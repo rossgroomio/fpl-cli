@@ -213,6 +213,7 @@ Which namespace each payload's `id` is in, and whether the row carries `code`:
 | `league-recap` | `squad[]`, `captain`, `vice_captain`, `transfers[]`, `transactions[]`, `lost_claims[]`, `fines[].players[]` | no id | yes (`code`, `player_in_code`, `player_out_code`) |
 | `league-recap` | `metadata.standout_players.top_scorers[]`, `.blanks[]` | main, under `--draft` too | yes |
 | `league-recap` | `metadata.player_of_the_month.months[].player` | no id (`code` and name) | yes, the award's player id, which is FPL's `code` |
+| `league-season` | `data.ownership[]`, `data.contested_claims[]` (draft only) | no id (`code` and name) | yes; a player recorded with no `code` is left out and counted (`players.unresolved`, a qualifier for claims) rather than joined on his name |
 | `intel`, `intel show`, `intel resolve` | player notes, `intel resolve` rows | no id | yes, null where unresolved |
 | `squad grid` (classic and `--draft`) | `data[]` | no id (name, position, club) | no |
 | `squad` | `position_analysis.*.players[]`, `injury_risks[]`, `form_analysis.*[]` | no id | no |
@@ -1985,6 +1986,78 @@ since left the league keeps the fines already ruled against them.
 and `is_fully_ruled`. `metadata` carries `season`, `fpl_format`, `league_id`, `gameweek`
 (the through point), `start_gameweek`, `rule_types`, `total_fines` and `qualifiers` — the
 same sentences printed beneath the table. Exits 1 with the shared `{"command", "error"}`
+envelope when no league id is configured for the format, or the season label is malformed.
+
+### League Season
+
+How the season has gone for every manager in the league, measured off what each
+`league-recap` recorded. `league-recap` answers "what happened this week"; this answers
+"how has the season gone", for classic and draft alike.
+
+```bash
+fpl league-season                  # Season to date, through the latest recorded gameweek
+fpl league-season -g 11            # Through GW11 only
+fpl league-season --season 2025-26 # An earlier season - the ledger partitions by season
+fpl league-season --draft          # Use draft league
+fpl league-season --format json    # JSON envelope for scripting/agents
+```
+
+Reads the ledger and nothing else, so it makes no network calls and works for any season
+still on disk. What it measures, per manager:
+
+- **Score spread** — mean, best, worst and standard deviation of gameweek scores, **net of
+  transfer hits** (the figure the table moves on). A draft score has no hit to take off. The
+  standard deviation is the population one (divide by n), and blank below two gameweeks.
+- **All-play record** — wins, draws and losses against every other manager, every
+  gameweek. Only pairings where both managers have a measured score count, so the total is
+  the pairings compared, not gameweeks times opponents.
+- **Points left on the bench (hindsight)** — the best valid eleven from the recorded fifteen,
+  any formation, minus what counted, with the armband left where it was. The same reselection
+  `league-recap`'s Biggest Bench award ranks on (`fpl_cli.services.best_xi`), so the two never
+  disagree. Bench Boost leaves nothing behind by construction.
+- **Keeper choice (hindsight)** — points from the keeper started against the one benched, in
+  gameweeks with one of each and no Bench Boost, how often the benched one outscored him, and
+  how often he came on anyway.
+- **Players used** — distinct players across every recorded squad except a Free Hit's (a
+  one-week squad, listed in `free_hit_gameweeks` instead), and starters whose points
+  counted who returned one point or fewer. A starter whose club had no fixture is counted
+  apart (`no_fixture_starts`), since his zero was never a chance.
+
+Draft leagues add two more:
+
+- **Ownership spells** — for every player, who held him and from which gameweek to which. A
+  gameweek with no recorded squad for that manager does not break a spell.
+- **Contested claims** — a player two or more managers claimed in one gameweek, who won him
+  and who was beaten, by the same rules as the recap's Most Contested award (issue #330).
+
+**A gameweek that could not be measured is named, never scored as zero.** Every measure
+carries the gameweeks it covers, and gameweeks never captured, unreadable, reaching nobody,
+holding headline numbers only (no squad, so no bench, keeper or player measures), or holding
+no record of lost claims are named beneath the tables. An unknown-status row is no score: its
+manager is named for that gameweek rather than given the standings figure the capture
+borrowed, and so is a manager with no row at all in a gameweek that recorded others (the recap
+records only the first standings page of a large league). A measure with nothing to measure is
+`null` in the JSON and `-` in the table, never `0`. Managers are ordered by all-play win share
+(shown as Win %), then mean score, then their key — never by the order the standings endpoint
+served them; a late joiner's share rests on fewer pairings, which the W-D-L column shows.
+`-g` runs from 1 and stops at the latest recorded gameweek. Tables go to stdout; the coverage
+line, the hindsight footnote and the qualifiers go to stderr.
+
+**JSON:** `data.managers[]` has one entry per recorded manager, each with
+`manager_key`, `manager_name`, `first_recorded_gameweek`, `last_recorded_gameweek`,
+`unmeasured_gameweeks`, and one object per measure — `scores` (`mean`, `best`, `worst`,
+`stdev`), `all_play` (`wins`, `draws`, `losses`, `win_share`), `bench` (`points`, `worst`,
+`hindsight: true`), `keeper` (`hindsight: true`, `started_points`, `benched_points`, `benched_outscored`,
+`bench_keeper_came_on`) and `players` (`used`, `unresolved` (entries per gameweek, not distinct players), `starts`,
+`low_return_starts`, `no_fixture_starts`, plus `squad_gameweeks` and `free_hit_gameweeks`, the
+coverage `used` and `unresolved` are counted over)
+— each carrying the `gameweeks` it covers. `data.ownership[]` (`code`, `name`, `position`,
+`spells[]`) and `data.contested_claims[]` (`gameweek`, `code`, `name`, `team`, `claimants`,
+`winner_manager_key`, `winner_manager_name`, `losers[]`) are draft-only and `null` for
+classic. `metadata` carries `season`, `fpl_format`, `league_id`, `gameweek` (the through
+point), `start_gameweek`, `manager_count`, `score_basis`, `hindsight_measures`, `gaps`
+(`uncaptured`, `unreadable`, `unreached`, `coarse`, `claims_unrecorded`) and `qualifiers` —
+the sentences printed beneath the tables. Exits 1 with the shared `{"command", "error"}`
 envelope when no league id is configured for the format, or the season label is malformed.
 
 ## Season Preview Intel

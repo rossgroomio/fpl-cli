@@ -36,6 +36,7 @@ COMMANDS = [
     pytest.param(["chips", "timing"], "classic_entry_id", "classic_entry_id", id="chips-timing"),
     pytest.param(["squad", "grid"], "classic_entry_id", "classic_entry_id is not set", id="squad-grid"),
     pytest.param(["league-fines"], "classic_league_id", "no classic league id", id="league-fines"),
+    pytest.param(["league-season"], "classic_league_id", "no classic league id", id="league-season"),
     pytest.param(["waivers"], "draft_league_id", "no draft_league_id configured", id="waivers"),
 ]
 
