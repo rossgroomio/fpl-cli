@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import logging
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
@@ -195,7 +196,10 @@ async def _fetch_swap_points(
     try:
         async with CoreInsightsClient(make_core_insights_fetcher(), seasons=(season,)) as client:
             return await client.get_gameweek_points(gameweeks)
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, OSError, ValueError, csv.Error) as exc:
+        # Network, an unwritable cache directory or a malformed file (bad
+        # encoding is a ValueError, bad rows a csv.Error): the ledger measures
+        # still stand, so this degrades rather than fails (#170).
         logger.warning("Could not fetch player points for swap value: %s", exc)
         return None
 
@@ -217,6 +221,9 @@ def _swap_points_metadata(result: LeagueSeason) -> dict[str, object] | None:
         ],
         "uncoded_moves": coverage.uncoded_moves,
         "closed_loops": coverage.closed_loops,
+        "redrafts": result.swaps.redrafts,
+        "unplaced_drafts": result.swaps.unplaced_drafts,
+        "drafts_recorded": result.swaps.drafts_recorded,
     }
 
 

@@ -79,10 +79,11 @@ class SwapMove:
     was held, less any without usable points, which are in
     `skipped_gameweeks`. A gameweek with no recorded squad for the manager
     inside his stay counts -- nothing says he left -- but one at the end of
-    it does not. `still_held` says he was in the squad at the end of the
-    window. `value` is None when either player has no points row in a
-    gameweek that was otherwise usable, and when no gameweek of the stay had
-    usable points at all: nothing was measured, which is not a measured zero.
+    it does not. `still_held` says he was in the squad through the last
+    gameweek measured; a stay a redraft cut short is never still held.
+    `value` is None when either player has no points row in a gameweek
+    that was otherwise usable, and when no gameweek of the stay had usable
+    points at all: nothing was measured, which is not a measured zero.
     `continues_place` is True when the player let go was himself brought in
     by an earlier move in the same squad place, whose regret already covers
     this one's stretch.
@@ -157,6 +158,14 @@ class LeagueSwaps:
     by_manager: dict[int, ManagerSwaps]
     moves: list[SwapMove]
     coverage: SwapCoverage
+    # Gameweeks a redraft came into force inside the span: every window ends
+    # the gameweek before the next one.
+    redrafts: list[int] = field(default_factory=list)
+    # Saved draft snapshots that don't say which gameweek they came into force.
+    unplaced_drafts: int = 0
+    # Draft: whether any draft was recorded at all. When none was, a redraft
+    # is invisible and every window may run across one. True for classic.
+    drafts_recorded: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -391,8 +400,23 @@ def build_swaps(
     through_gameweek: int,
     start_gameweek: int,
     names: Mapping[int, str],
+    redrafts: Sequence[int] = (),
+    unplaced_drafts: int = 0,
+    drafts_recorded: bool = True,
 ) -> LeagueSwaps:
+    """Measure every recorded move.
+
+    `redrafts` are the gameweeks a redraft came into force. A move's stay and
+    its squad place's trail both end the gameweek before the next one: a
+    redraft hands out whole squads with no recorded moves, so a player the
+    same manager drafts again is a new holding, not the waiver move's.
+    """
     gameweeks = range(start_gameweek, through_gameweek + 1)
+
+    def window_end(gameweek: int) -> int:
+        later = [r for r in redrafts if r > gameweek]
+        return min(through_gameweek, min(later) - 1) if later else through_gameweek
+
     coverage = check_points(ledger, points, gameweeks)
     usable = set(coverage.usable)
     pts: Mapping[int, Mapping[int, int]] = points or {}
@@ -407,7 +431,7 @@ def build_swaps(
     trails = {
         id(move): _place_holders(
             ledger.squads.get(move.manager_key, {}), replaced_by.get(move.manager_key, {}),
-            move.player_in.code, move.gameweek, through_gameweek,
+            move.player_in.code, move.gameweek, window_end(move.gameweek),
         )
         for move in ordered
     }
@@ -420,7 +444,11 @@ def build_swaps(
     measured_moves: list[SwapMove] = []
     for move in ordered:
         squads = ledger.squads.get(move.manager_key, {})
-        held, still_held = _held_window(squads, move.player_in.code, move.gameweek, through_gameweek)
+        end = window_end(move.gameweek)
+        held, still_held = _held_window(squads, move.player_in.code, move.gameweek, end)
+        # A stay cut short by a redraft ended there, whoever the redraft
+        # handed him to: he is not still held on the waiver move's account.
+        still_held = still_held and end == through_gameweek
         counted = [gw for gw in held if gw in usable]
         skipped = [gw for gw in held if gw not in usable]
         in_points = out_points = value = None
@@ -479,7 +507,12 @@ def build_swaps(
         )
         for key in names
     }
-    return LeagueSwaps(by_manager=by_manager, moves=measured_moves, coverage=coverage)
+    return LeagueSwaps(
+        by_manager=by_manager, moves=measured_moves, coverage=coverage,
+        redrafts=[r for r in sorted(set(redrafts)) if start_gameweek < r <= through_gameweek],
+        unplaced_drafts=unplaced_drafts,
+        drafts_recorded=drafts_recorded,
+    )
 
 
 def _rank(move: SwapMove, value: int) -> tuple[int, int, int]:

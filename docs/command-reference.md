@@ -2056,6 +2056,12 @@ recorded squads to check it against (`unverified`) is left out on both sides of 
 once and named, never counted as zero. A move with a player missing from a usable gameweek's
 file, or whose whole stay fell in gameweeks left out, is unmeasured (`value: null`) and left
 out of the totals and the hit rate.
+A redraft hands out whole squads with no recorded moves, so every stay and squad-place trail
+ends the gameweek before a redraft comes into force, read from the draft snapshots the recap
+saves and the lost-draft markers beside them (`metadata.swap_points.redrafts`); a record that
+can't be read or doesn't say its gameweek is counted in `unplaced_drafts` and named, and a
+season with no draft recorded at all says a redraft could not be seen. If the points can't be fetched at all, whether the network, an
+unwritable cache or a malformed file, the swap figures are `null` and the other measures stand.
 Trades are not in the moves feed, so they are not measured. Classic transfers are not measured
 yet.
 
@@ -2085,7 +2091,7 @@ coverage `used` and `unresolved` are counted over)
 `winner_manager_key`, `winner_manager_name`, `losers[]`) are draft-only and `null` for
 classic, as are `data.swaps[]` — one entry per move with `manager_key`, `manager_name`,
 `gameweek`, `kind`, `player_in` and `player_out` (`code`, `name`, `team`), `passed_through`,
-`gameweeks` (counted), `skipped_gameweeks` (held but without usable points), `still_held`,
+`gameweeks` (counted), `skipped_gameweeks` (held but without usable points), `still_held` (never true for a stay a redraft cut short),
 `continues_place`, `in_points`, `out_points`, `value` and `regret` (`gameweeks`, `released_points`,
 `place_points`, `value`, `followed_codes`, `place_lost_at`) — and each manager's `swaps`
 (`gameweeks` read, `moves`, `measured`, `total`, `wins`, `losses`, `level`, `hit_rate`,
@@ -2093,7 +2099,7 @@ classic, as are `data.swaps[]` — one entry per move with `manager_key`, `manag
 point), `start_gameweek`, `manager_count`, `score_basis`, `hindsight_measures`, `gaps`
 (`uncaptured`, `unreadable`, `unreached`, `coarse`, `claims_unrecorded`), `swap_points`
 (draft only: `source`, `reachable`, `gameweeks` usable, `unpublished`, `unverified`, `disagreeing[]`,
-`uncoded_moves`, `closed_loops`; `null` for classic) and `qualifiers` —
+`uncoded_moves`, `closed_loops`, `redrafts`, `unplaced_drafts`, `drafts_recorded`; `null` for classic) and `qualifiers` —
 the sentences printed beneath the tables. Exits 1 with the shared `{"command", "error"}`
 envelope when no league id is configured for the format, or the season label is malformed.
 
