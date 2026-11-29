@@ -671,7 +671,8 @@ def _summarise(
 ) -> ManagerSwaps:
     valued = [m for m in moves if m.value is not None]
     # Best and worst rest on firm pairings only: an unfirm move's value is
-    # partly the order FPL happened to list a group in.
+    # partly the order FPL happened to list a group in. Worst needs a second
+    # firm move, or the one move would be named as both.
     ranked = [m for m in valued if m.firm]
     values = [m.value for m in valued if m.value is not None]
     wins = sum(1 for v in values if v > 0)
@@ -695,8 +696,8 @@ def _summarise(
         level=len(values) - wins - losses,
         hit_rate=round(wins / len(values), 3) if values else None,
         best=max(ranked, key=lambda m: _rank(m, cast("int", m.value)), default=None),
-        worst=min(ranked, key=lambda m: (cast("int", m.value), m.gameweek, m.player_in.code),
-                  default=None),
+        worst=min(ranked, key=lambda m: (cast("int", m.value), m.gameweek, m.player_in.code))
+        if len(ranked) > 1 else None,
         regret_measured=len(places),
         regret_total=None if unmeasured or (moves and not places) else sum(regret_values),
         # Like best and worst, only a firm pairing can be named: the regret of
