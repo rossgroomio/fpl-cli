@@ -360,6 +360,8 @@ def test_an_unreachable_dataset_degrades_to_none():
     import httpx
 
     class _Failing:
+        error: Exception = httpx.ConnectError("offline")
+
         def __init__(self, *args, **kwargs):
             pass
 
@@ -372,14 +374,16 @@ def test_an_unreachable_dataset_degrades_to_none():
         async def get_gameweek_points(self, gameweeks):
             raise self.error
 
-    _Failing.error = httpx.ConnectError("offline")  # type: ignore[attr-defined]
-
     with (
         patch("fpl_cli.api.core_insights.CoreInsightsClient", _Failing),
         patch("fpl_cli.api.core_insights.make_core_insights_fetcher"),
     ):
         assert asyncio.run(_real_fetch_swap_points(SEASON, [1, 2, 3])) is None
         # An unwritable cache or a malformed file degrades the same way (#170).
-        for error in (PermissionError("cache is read-only"), csv.Error("bad row")):
-            _Failing.error = error  # type: ignore[attr-defined]
+        for error in (
+            PermissionError("cache is read-only"),
+            csv.Error("bad row"),
+            UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+        ):
+            _Failing.error = error
             assert asyncio.run(_real_fetch_swap_points(SEASON, [1, 2, 3])) is None

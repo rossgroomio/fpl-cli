@@ -196,9 +196,10 @@ async def _fetch_swap_points(
     try:
         async with CoreInsightsClient(make_core_insights_fetcher(), seasons=(season,)) as client:
             return await client.get_gameweek_points(gameweeks)
-    except (httpx.HTTPError, OSError, csv.Error) as exc:
-        # Network, an unwritable cache directory or a malformed file: the
-        # ledger measures still stand, so this degrades rather than fails (#170).
+    except (httpx.HTTPError, OSError, ValueError, csv.Error) as exc:
+        # Network, an unwritable cache directory or a malformed file (bad
+        # encoding is a ValueError, bad rows a csv.Error): the ledger measures
+        # still stand, so this degrades rather than fails (#170).
         logger.warning("Could not fetch player points for swap value: %s", exc)
         return None
 
