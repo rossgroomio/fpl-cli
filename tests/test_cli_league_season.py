@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+import pytest
 from click.testing import CliRunner
 
+from fpl_cli.cli.league_season import _fetch_swap_points as _real_fetch_swap_points
 from fpl_cli.cli.league_season import league_season_command
 from fpl_cli.models.league_history import LedgerLostClaim, LedgerPlayer, LedgerTransaction
 from fpl_cli.services.league_history import LeagueHistoryStore
@@ -31,6 +33,15 @@ def _squad(base_code: int, bench_mid_points: int = 0) -> list[LedgerPlayer]:
         )
         for slot, position in enumerate(_POSITIONS)
     ]
+
+
+@pytest.fixture(autouse=True)
+def _no_points_fetch():
+    """The draft swap measures fetch player points; no test reaches the network."""
+    with patch(
+        "fpl_cli.cli.league_season._fetch_swap_points", new=AsyncMock(return_value=None),
+    ) as fetch:
+        yield fetch
 
 
 def _store(fpl_format: str = "classic") -> LeagueHistoryStore:
@@ -237,3 +248,131 @@ class TestReviewFollowUps:
         assert alice["bench"]["points"] is None
         assert alice["players"]["used"] is None
         assert alice["scores"]["stdev"] is None, "one gameweek is no spread"
+
+
+def _recorded_points(*extra: int) -> dict[int, int]:
+    """Points that agree with what `_squad(100)` recorded: starters 2, bench 0."""
+    points = {p.code: p.points for p in _squad(100) if p.code is not None}
+    points.update({code: 2 for code in extra})
+    return points
+
+
+class TestSwapValue:
+    def _seed(self) -> None:
+        # Alice swaps P105 (a MID) for Target in GW2 and keeps him.
+        store = _store("draft")
+        swap = LedgerTransaction(
+            player_in="Target", player_in_team="CHE", player_in_code=777,
+            player_out="P105", player_out_team="ARS", player_out_code=105,
+        )
+        gw2 = [p for p in _squad(100) if p.code != 105]
+        gw2.append(LedgerPlayer(name="Target", team="CHE", position="MID", code=777, points=2,
+                                contributed=True))
+        store.append_rows(1, [
+            _row(1, 1, "Alice", fpl_format="draft", gross_points=40, squad=_squad(100),
+                 lost_claims=[]),
+        ])
+        store.append_rows(2, [
+            _row(2, 1, "Alice", fpl_format="draft", gross_points=40, squad=gw2,
+                 transactions=[swap], lost_claims=[]),
+        ])
+
+    def test_the_payload_carries_each_move_and_the_points_it_was_measured_on(
+        self, _no_points_fetch,
+    ):
+        self._seed()
+        # Squad players score 2 as recorded; the dropped one scored 7 elsewhere.
+        points = {gw: _recorded_points(777) for gw in (1, 2)}
+        points[2][105] = 7
+        _no_points_fetch.return_value = points
+
+        payload = _payload(_invoke(["--draft", "--format", "json"]))
+
+        move = payload["data"]["swaps"][0]
+        assert move["player_in"] == {"code": 777, "name": "Target", "team": "CHE"}
+        assert move["gameweeks"] == [2]
+        assert move["value"] == -5
+        assert move["regret"]["value"] == 5
+        alice = payload["data"]["managers"][0]["swaps"]
+        assert alice["total"] == -5
+        assert alice["hit_rate"] == 0.0
+        meta = payload["metadata"]["swap_points"]
+        assert meta["reachable"] is True
+        assert meta["gameweeks"] == [1, 2]
+        assert meta["unverified"] == []
+        _no_points_fetch.assert_awaited_once()
+
+    def test_only_recorded_gameweeks_are_fetched_and_a_gap_is_unverified(
+        self, _no_points_fetch,
+    ):
+        store = _store("draft")
+        for gw in (1, 3):
+            store.append_rows(gw, [
+                _row(gw, 1, "Alice", fpl_format="draft", gross_points=40, squad=_squad(100),
+                     lost_claims=[]),
+            ])
+        _no_points_fetch.return_value = {gw: _recorded_points() for gw in (1, 3)}
+
+        payload = _payload(_invoke(["--draft", "--format", "json"]))
+
+        _no_points_fetch.assert_awaited_once()
+        assert list(_no_points_fetch.await_args.args[1]) == [1, 3]
+        meta = payload["metadata"]["swap_points"]
+        assert meta["unverified"] == [2]
+        assert meta["unpublished"] == []
+
+    def test_unreachable_points_leave_the_measures_null_and_say_why(self):
+        self._seed()
+
+        result = _invoke(["--draft", "--format", "json"])
+        payload = _payload(result)
+
+        assert payload["data"]["swaps"][0]["value"] is None
+        assert payload["data"]["managers"][0]["swaps"]["total"] is None
+        assert payload["metadata"]["swap_points"]["reachable"] is False
+        assert any("could not be fetched" in q for q in payload["metadata"]["qualifiers"])
+
+    def test_the_table_shows_the_moves(self, _no_points_fetch):
+        self._seed()
+        _no_points_fetch.return_value = {gw: _recorded_points(777) for gw in (1, 2)}
+
+        output = _invoke(["--draft"]).output.replace("\n", "")
+
+        assert "Waiver and free-agent moves" in output
+        assert "Target" in output
+        assert "(+0)" in output
+
+    def test_classic_fetches_nothing_and_carries_no_swaps(self, _no_points_fetch):
+        _seed_classic()
+
+        payload = _payload(_invoke(["--format", "json"]))
+
+        assert payload["data"]["swaps"] is None
+        assert payload["metadata"]["swap_points"] is None
+        assert payload["data"]["managers"][0]["swaps"] is None
+        _no_points_fetch.assert_not_awaited()
+
+
+def test_an_unreachable_dataset_degrades_to_none():
+    import asyncio
+
+    import httpx
+
+    class _Failing:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def get_gameweek_points(self, gameweeks):
+            raise httpx.ConnectError("offline")
+
+    with (
+        patch("fpl_cli.api.core_insights.CoreInsightsClient", _Failing),
+        patch("fpl_cli.api.core_insights.make_core_insights_fetcher"),
+    ):
+        assert asyncio.run(_real_fetch_swap_points(SEASON, [1, 2, 3])) is None

@@ -18,6 +18,11 @@ which needs no data source beyond it:
   gameweeks.
 - **Contested claims** (draft): a player more than one manager claimed in a
   gameweek, and who got him.
+- **Swap value and squad-place regret** (draft, slices 2 and 3): what each
+  completed move gained over the gameweeks the incoming player stayed, and
+  what the dropped player has scored since against everything his squad place
+  produced. The one measure that needs points for players outside every
+  squad, which the caller fetches and passes in (`league_season_swaps`).
 
 It reads the same way `league_history_fines` does -- `captured_gameweeks()`
 then `resolved_gameweek()`, which resolves duplicate rows per R3 -- and for
@@ -49,6 +54,7 @@ from __future__ import annotations
 
 import dataclasses
 import statistics
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -62,6 +68,14 @@ from fpl_cli.models.league_history import (
 )
 from fpl_cli.services.best_xi import best_xi_selection
 from fpl_cli.services.league_history import LeagueHistoryError, LeagueHistoryStore
+from fpl_cli.services.league_season_swaps import (
+    POINTS_SOURCE,
+    LeagueSwaps,
+    ManagerSwaps,
+    SwapLedger,
+    build_swaps,
+    serialize_manager_swaps,
+)
 from fpl_cli.utils.gameweek import format_gameweek_list
 
 if TYPE_CHECKING:
@@ -205,6 +219,8 @@ class ManagerSeason:
     bench: BenchLosses
     keeper: KeeperChoice
     players: PlayersUsed
+    # Draft only; None for classic, which has no swap measure yet.
+    swaps: ManagerSwaps | None = None
 
 
 @dataclass(frozen=True)
@@ -288,6 +304,8 @@ class LeagueSeason:
     ownership: list[PlayerOwnership] | None
     contested_claims: list[ContestedClaim] | None
     qualifiers: list[str]
+    # Draft only, like ownership.
+    swaps: LeagueSwaps | None = None
 
     @property
     def has_records(self) -> bool:
@@ -643,18 +661,70 @@ def _qualifiers(
     return lines
 
 
+def _swap_qualifiers(swaps: LeagueSwaps) -> list[str]:
+    coverage = swaps.coverage
+    lines: list[str] = []
+    if coverage.unreachable:
+        lines.append(
+            f"Swap value and squad-place regret need every player's points, from {POINTS_SOURCE}, "
+            f"which could not be fetched; they are left out rather than scored as zero.",
+        )
+        return lines
+    if coverage.unpublished:
+        lines.append(
+            f"{format_gameweek_list(coverage.unpublished)} has no published player points yet, so "
+            f"swap value and regret leave it out on both sides of every move.",
+        )
+    if coverage.unverified:
+        lines.append(
+            f"{format_gameweek_list(coverage.unverified)}: no recorded squads, so there is nothing "
+            f"to check the player points against; swap value and regret leave it out on both "
+            f"sides of every move.",
+        )
+    for gameweek, count in sorted(coverage.disagreeing.items()):
+        lines.append(
+            f"GW{gameweek}: the player points dataset disagrees with the recorded squads for "
+            f"{count} player(s), so swap value and regret leave it out on both sides of every "
+            f"move.",
+        )
+    if coverage.uncoded_moves:
+        lines.append(
+            f"{coverage.uncoded_moves} move(s) name a player with no code and are left out of the "
+            f"swap measures.",
+        )
+    if swaps.moves:
+        lines.append(
+            "Swap value counts the incoming player's points, bench included, while he stayed "
+            "in the squad, against the outgoing player's over the same gameweeks; a chain of "
+            "moves in one gameweek counts as the one move it amounts to. Regret follows the "
+            "squad place through later moves until it can no longer be traced, and the "
+            "total counts each squad place once.",
+        )
+    return lines
+
+
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
 
-def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> LeagueSeason:
+def build_league_season(
+    store: LeagueHistoryStore,
+    through_gameweek: int,
+    *,
+    swap_points: Mapping[int, Mapping[int, int]] | None = None,
+) -> LeagueSeason:
     """Fold one partition's ledger into season-to-date measures.
 
     The span starts at the partition's earliest captured gameweek, which
     never invents a gap before the league's own first row. Never raises for a
     store problem: an unreadable gameweek is named in the qualifiers and left
     out, as every other ledger reader does (R4).
+
+    `swap_points` is each gameweek's points per player code, for every player
+    whether held or not (`CoreInsightsClient.get_gameweek_points`). A draft
+    league's swap measures read it; None means it could not be had, and the
+    swap measures say so rather than scoring anything as zero.
     """
     is_draft = store.fpl_format == "draft"
     captured = [gw for gw in store.captured_gameweeks() if gw <= through_gameweek]
@@ -676,6 +746,7 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
     contested: list[ContestedClaim] = []
     unresolved_claims = 0
     uncoded_holdings = 0
+    swap_ledger = SwapLedger()
 
     for gameweek in range(start_gameweek, through_gameweek + 1):
         if gameweek not in captured_set:
@@ -730,6 +801,7 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
             claims, uncoded = _contested_claims(gameweek, resolved, names)
             contested.extend(claims)
             unresolved_claims += uncoded
+            swap_ledger.record_gameweek(gameweek, resolved)
             for row in resolved.values():
                 if _has_squad(row):
                     uncoded_holdings += _fold_spells(
@@ -763,6 +835,16 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
         )
         for claim in contested
     ]
+
+    swaps: LeagueSwaps | None = None
+    if is_draft and managers:
+        swaps = build_swaps(
+            swap_ledger, swap_points,
+            through_gameweek=through_gameweek, start_gameweek=start_gameweek, names=names,
+        )
+        managers = [
+            dataclasses.replace(m, swaps=swaps.by_manager.get(m.manager_key)) for m in managers
+        ]
 
     ownership: list[PlayerOwnership] | None = None
     if is_draft:
@@ -800,7 +882,7 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
             gaps, managers, start_gameweek,
             unresolved_claims=unresolved_claims, uncoded_holdings=uncoded_holdings,
             is_draft=is_draft,
-        )
+        ) + (_swap_qualifiers(swaps) if swaps is not None else [])
     else:
         qualifiers = [
             f"No league history has been recorded through GW{through_gameweek}, so there is "
@@ -818,6 +900,7 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
         ownership=ownership,
         contested_claims=contested if is_draft else None,
         qualifiers=qualifiers,
+        swaps=swaps,
     )
 
 
@@ -943,6 +1026,7 @@ def serialize_manager_season(manager: ManagerSeason) -> dict[str, object]:
             "benched_outscored": keeper.benched_outscored,
             "bench_keeper_came_on": keeper.bench_keeper_came_on,
         },
+        "swaps": None if manager.swaps is None else serialize_manager_swaps(manager.swaps),
         "players": {
             "gameweeks": players.gameweeks,
             "squad_gameweeks": players.squad_gameweeks,
