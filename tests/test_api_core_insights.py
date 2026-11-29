@@ -1485,3 +1485,63 @@ class TestBlankMeansUnknown:
                 await client.get_match_stats(3)
 
         assert "could not be fetched" not in caplog.text
+
+
+class TestGameweekPoints:
+    """Every player's points per gameweek, for the league-season swap measures (#566)."""
+
+    _HEADER = "id,now_cost,total_points,event_points,web_name\n"
+
+    @respx.mock
+    async def test_points_are_keyed_by_player_code_and_cover_non_playing_players(self, tmp_path):
+        respx.get(f"{BASE}/{CI_SEASON}/players.csv").mock(
+            return_value=Response(200, text=PLAYERS_CSV)
+        )
+        _mock_gw_routes({
+            1: self._HEADER + "100,13.0,12,12,Salah\n200,15.0,0,0,Haaland\n",
+            # A double gameweek is one row with both fixtures summed.
+            2: self._HEADER + "100,13.1,15,15,Salah\n",
+        })
+
+        async with CoreInsightsClient(_make_fetcher(tmp_path)) as client:
+            points = await client.get_gameweek_points([1, 2])
+
+        assert points == {1: {80201: 12, 206325: 0}, 2: {80201: 15}}
+
+    @respx.mock
+    async def test_a_header_only_or_missing_gameweek_is_absent_not_zero(self, tmp_path):
+        respx.get(f"{BASE}/{CI_SEASON}/players.csv").mock(
+            return_value=Response(200, text=PLAYERS_CSV)
+        )
+        _mock_gw_routes({1: self._HEADER + "100,13.0,3,3,Salah\n", 2: self._HEADER})
+
+        async with CoreInsightsClient(_make_fetcher(tmp_path)) as client:
+            points = await client.get_gameweek_points(range(1, 4))
+
+        assert points == {1: {80201: 3}}
+
+    @respx.mock
+    async def test_a_row_the_lookup_cannot_place_is_dropped(self, tmp_path):
+        respx.get(f"{BASE}/{CI_SEASON}/players.csv").mock(
+            return_value=Response(200, text=PLAYERS_CSV)
+        )
+        _mock_gw_routes({1: self._HEADER + "777,5.0,9,9,Newcomer\n100,13.0,2,2,Salah\n"})
+
+        async with CoreInsightsClient(_make_fetcher(tmp_path)) as client:
+            points = await client.get_gameweek_points([1])
+
+        assert points == {1: {80201: 2}}
+
+    @respx.mock
+    async def test_a_file_without_total_points_is_left_out_with_a_warning(self, tmp_path, caplog):
+        respx.get(f"{BASE}/{CI_SEASON}/players.csv").mock(
+            return_value=Response(200, text=PLAYERS_CSV)
+        )
+        _mock_gw_routes({1: "id,now_cost\n100,13.0\n"})
+
+        async with CoreInsightsClient(_make_fetcher(tmp_path)) as client:
+            with caplog.at_level(logging.WARNING):
+                points = await client.get_gameweek_points([1])
+
+        assert points == {}
+        assert "total_points" in caplog.text

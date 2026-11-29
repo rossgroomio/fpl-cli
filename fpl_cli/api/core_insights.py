@@ -11,7 +11,7 @@ import asyncio
 import csv
 import io
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import timedelta
 from math import isfinite
 from typing import ClassVar, Self, TypedDict
@@ -86,7 +86,7 @@ PLAYERS_CSV_REQUIRED_COLUMNS: frozenset[str] = frozenset({
 PLAYERSTATS_REQUIRED_COLUMNS: frozenset[str] = frozenset({
     "id", "gw", "now_cost", "cost_change_start", "total_points", "minutes",
 })
-GW_STATS_REQUIRED_COLUMNS: frozenset[str] = frozenset({"id", "now_cost"})
+GW_STATS_REQUIRED_COLUMNS: frozenset[str] = frozenset({"id", "now_cost", "total_points"})
 MATCHES_REQUIRED_COLUMNS: frozenset[str] = frozenset({
     "match_id", "gameweek", "home_team", "home_team_elo", "away_team_elo",
 })
@@ -430,6 +430,36 @@ def parse_gw_stat_rows(
             gw_row["code"] = player.player_code
         parsed[pid] = gw_row
     return parsed, rows_read
+
+
+def parse_gw_points(
+    text: str, lookup: Mapping[int, PlayerLookup]
+) -> tuple[dict[int, int], int]:
+    """Parse one gameweek's player_gameweek_stats.csv into {player_code: points}.
+
+    `total_points` in these per-gameweek files is the gameweek's own figure,
+    not the season's running total: it equals `event_points` on every row,
+    and a double gameweek is one row with both fixtures summed (checked
+    against playerstats.csv's cumulative totals for 2025-26's three doubles).
+    Keyed by `player_code` through `lookup`, since the file's `id` is the
+    season-local main-game id; a row whose id the lookup cannot place is
+    dropped rather than joined on a name. Returns the points and the number of
+    data rows read, so a header-only file (an unplayed gameweek) reads as 0.
+    """
+    points: dict[int, int] = {}
+    rows_read = 0
+    for row in csv.DictReader(io.StringIO(text)):
+        rows_read += 1
+        try:
+            pid = int(row["id"])
+            total = int(round(float(row["total_points"])))
+        except (ValueError, KeyError, TypeError):
+            continue
+        player = lookup.get(pid)
+        if player is None or player.player_code in points:
+            continue
+        points[player.player_code] = total
+    return points, rows_read
 
 
 class CoreInsightsClient:
@@ -846,6 +876,41 @@ class CoreInsightsClient:
         if self._gw_rows is None:
             self._gw_rows = await self._fetch_all_gw_rows()
         return self._compute_gw_profiles(self._gw_rows, last_n=last_n)
+
+    async def get_gameweek_points(self, gameweeks: Iterable[int]) -> dict[int, dict[int, int]]:
+        """Each listed gameweek's points per player, keyed by `player_code`.
+
+        Covers every player in the file, including those who did not play, so
+        a player outside every squad still has a figure. A gameweek is left
+        out of the result when its file 404s, holds only a header (the
+        dataset publishes empty files for gameweeks not yet played), or
+        nothing in it could be placed: absent, never a gameweek of zeros. The
+        caller decides which gameweeks are finished; this reads whatever is
+        published.
+        """
+        wanted = sorted(set(gameweeks))
+        if not wanted:
+            return {}
+        lookup = await self._fetch_player_lookup()
+        texts = await asyncio.gather(*(self._fetch_single_gw(gw) for gw in wanted))
+        source = f"Core-Insights {self._season_label} player_gameweek_stats.csv"
+        result: dict[int, dict[int, int]] = {}
+        for gw, text in zip(wanted, texts, strict=True):
+            if not text:
+                continue
+            if not header_covers(
+                source,
+                csv.DictReader(io.StringIO(text)).fieldnames,
+                GW_STATS_REQUIRED_COLUMNS,
+                degraded=f"GW{gw} points are unavailable",
+            ):
+                continue
+            points, rows_read = parse_gw_points(text, lookup)
+            if rows_read and not points:
+                warn_all_rows_skipped(source, rows_read, degraded=f"GW{gw} points are unavailable")
+            if points:
+                result[gw] = points
+        return result
 
     async def _fetch_single_gw(self, gw: int) -> str:
         """Fetch one GW's player_gameweek_stats.csv, or "" when it 404s."""

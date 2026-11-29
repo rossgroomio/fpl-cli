@@ -213,7 +213,7 @@ Which namespace each payload's `id` is in, and whether the row carries `code`:
 | `league-recap` | `squad[]`, `captain`, `vice_captain`, `transfers[]`, `transactions[]`, `lost_claims[]`, `fines[].players[]` | no id | yes (`code`, `player_in_code`, `player_out_code`) |
 | `league-recap` | `metadata.standout_players.top_scorers[]`, `.blanks[]` | main, under `--draft` too | yes |
 | `league-recap` | `metadata.player_of_the_month.months[].player` | no id (`code` and name) | yes, the award's player id, which is FPL's `code` |
-| `league-season` | `data.ownership[]`, `data.contested_claims[]` (draft only) | no id (`code` and name) | yes; a player recorded with no `code` is left out and counted (`players.unresolved`, a qualifier for claims) rather than joined on his name |
+| `league-season` | `data.ownership[]`, `data.contested_claims[]`, `data.swaps[]` and each manager's `swaps` best/worst moves (draft only) | no id (`code` and name) | yes; a player recorded with no `code` is left out and counted (`players.unresolved`, a qualifier for claims) rather than joined on his name |
 | `intel`, `intel show`, `intel resolve` | player notes, `intel resolve` rows | no id | yes, null where unresolved |
 | `squad grid` (classic and `--draft`) | `data[]` | no id (name, position, club) | no |
 | `squad` | `position_analysis.*.players[]`, `injury_risks[]`, `form_analysis.*[]` | no id | no |
@@ -2002,8 +2002,10 @@ fpl league-season --draft          # Use draft league
 fpl league-season --format json    # JSON envelope for scripting/agents
 ```
 
-Reads the ledger and nothing else, so it makes no network calls and works for any season
-still on disk. What it measures, per manager:
+Reads the ledger, so the classic measures make no network calls and work for any season
+still on disk. A draft league's swap measures also fetch every player's gameweek points (see
+below), and are left out, with a line saying so, when they cannot be had. What it measures,
+per manager:
 
 - **Score spread** — mean, best, worst and standard deviation of gameweek scores, **net of
   transfer hits** (the figure the table moves on). A draft score has no hit to take off. The
@@ -2029,6 +2031,28 @@ Draft leagues add two more:
   gameweek with no recorded squad for that manager does not break a spell.
 - **Contested claims** — a player two or more managers claimed in one gameweek, who won him
   and who was beaten, by the same rules as the recap's Most Contested award (issue #330).
+- **Swap value** — for every completed waiver or free-agent move, the points the incoming
+  player scored while he stayed in the squad, bench included, minus what the outgoing player
+  scored over the same gameweeks. A chain of moves in one gameweek (B in for A, then C in for
+  B) counts as the one move it amounts to, C in for A, and a closed loop as no move — the
+  recap's chains (#522), so the two never disagree. A pickup dropped again before he played
+  scores nothing. Per manager: moves, net total, hit rate (moves that gained, over moves
+  measured; a level move counts against it), best and worst move.
+- **Squad-place regret** — what each dropped player has scored since, minus everything his
+  squad place produced since, following the place through later moves. Positive means keeping
+  him would have done better. The trail stops where the place's holder left with no recorded
+  move replacing him (a trade, or a gap in the record), at `place_lost_at`.
+
+The swap measures need points for players outside every squad, which the ledger does not hold.
+They come from FPL-Core-Insights' per-gameweek player files, which carry every player whether
+he played or not (a double gameweek is one row with both fixtures summed), joined on the stable
+player `code`. Only gameweeks the ledger has recorded are read, and the recap records only
+finished ones. Each gameweek is checked against the points the ledger recorded for every squad
+player: a gameweek whose file disagrees, or that has no published file yet, is left out on both
+sides of every move at once and named, never counted as zero. A move with a player missing
+from a usable gameweek's file is unmeasured (`value: null`) and left out of the totals.
+Trades are not in the moves feed, so they are not measured. Classic transfers are not measured
+yet.
 
 **A gameweek that could not be measured is named, never scored as zero.** Every measure
 carries the gameweeks it covers, and gameweeks never captured, unreadable, reaching nobody,
@@ -2054,9 +2078,17 @@ coverage `used` and `unresolved` are counted over)
 — each carrying the `gameweeks` it covers. `data.ownership[]` (`code`, `name`, `position`,
 `spells[]`) and `data.contested_claims[]` (`gameweek`, `code`, `name`, `team`, `claimants`,
 `winner_manager_key`, `winner_manager_name`, `losers[]`) are draft-only and `null` for
-classic. `metadata` carries `season`, `fpl_format`, `league_id`, `gameweek` (the through
+classic, as are `data.swaps[]` — one entry per move with `manager_key`, `manager_name`,
+`gameweek`, `kind`, `player_in` and `player_out` (`code`, `name`, `team`), `passed_through`,
+`gameweeks` (counted), `skipped_gameweeks` (held but without usable points), `still_held`,
+`in_points`, `out_points`, `value` and `regret` (`gameweeks`, `released_points`,
+`place_points`, `value`, `followed_codes`, `place_lost_at`) — and each manager's `swaps`
+(`gameweeks` read, `moves`, `measured`, `total`, `wins`, `losses`, `level`, `hit_rate`,
+`best`, `worst`, `regret_measured`, `regret_total`, `worst_regret`), `null` for classic. `metadata` carries `season`, `fpl_format`, `league_id`, `gameweek` (the through
 point), `start_gameweek`, `manager_count`, `score_basis`, `hindsight_measures`, `gaps`
-(`uncaptured`, `unreadable`, `unreached`, `coarse`, `claims_unrecorded`) and `qualifiers` —
+(`uncaptured`, `unreadable`, `unreached`, `coarse`, `claims_unrecorded`), `swap_points`
+(draft only: `source`, `reachable`, `gameweeks` usable, `unpublished`, `disagreeing[]`,
+`uncoded_moves`, `closed_loops`; `null` for classic) and `qualifiers` —
 the sentences printed beneath the tables. Exits 1 with the shared `{"command", "error"}`
 envelope when no league id is configured for the format, or the season label is malformed.
 

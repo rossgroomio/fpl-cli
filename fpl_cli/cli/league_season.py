@@ -1,12 +1,16 @@
 """Season-to-date league measures read back from the league-history ledger."""
-# Pattern: direct-api (reads the local ledger only -- no network at all)
+# Pattern: direct-api (reads the local ledger; a draft league also fetches every
+# player's gameweek points from the FPL-Core-Insights dataset for swap value)
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import click
+import httpx
 from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
@@ -30,6 +34,8 @@ from fpl_cli.season import is_season_label, season_label
 
 if TYPE_CHECKING:
     from fpl_cli.services.league_season import LeagueSeason
+
+logger = logging.getLogger(__name__)
 
 # How many players the ownership table shows: the most-traded first. The JSON
 # carries every player.
@@ -58,11 +64,13 @@ def league_season_command(
     Score spread, an all-play record (every manager against every other,
     every gameweek), points left on the bench, keeper choice, players used
     and starters who returned a point or fewer. Draft leagues also get who
-    held each player and which waiver claims were contested.
+    held each player, which waiver claims were contested, and what each
+    waiver or free-agent move gained or cost.
 
-    Reads what `league-recap` has recorded each gameweek, so it needs no
-    network. Gameweeks that could not be measured are named beneath the
-    tables, never counted as zero.
+    Reads what `league-recap` has recorded each gameweek. Classic needs no
+    network; draft fetches every player's gameweek points for the move
+    measures, and leaves those out if it cannot. Gameweeks that could not be
+    measured are named beneath the tables, never counted as zero.
     """
     from fpl_cli.services.league_history import LeagueHistoryStore, most_recent_captured_season
     from fpl_cli.services.league_season import (
@@ -72,6 +80,7 @@ def league_season_command(
         serialize_manager_season,
         serialize_ownership,
     )
+    from fpl_cli.services.league_season_swaps import serialize_swap_move
 
     settings = get_settings(ctx)
     fmt = get_format(ctx)
@@ -116,7 +125,10 @@ def league_season_command(
         latest = captured[-1] if captured else 0
         through = latest if gameweek is None else (min(gameweek, latest) if captured else gameweek)
 
-        result = build_league_season(store, through)
+        swap_points = (
+            asyncio.run(_fetch_swap_points(season, through)) if is_draft and captured else None
+        )
+        result = build_league_season(store, through, swap_points=swap_points)
 
         if output_format == "json":
             gaps = result.gaps
@@ -131,6 +143,10 @@ def league_season_command(
                     "contested_claims": (
                         None if result.contested_claims is None
                         else [serialize_contested_claim(c) for c in result.contested_claims]
+                    ),
+                    "swaps": (
+                        None if result.swaps is None
+                        else [serialize_swap_move(m) for m in result.swaps.moves]
                     ),
                 },
                 metadata={
@@ -149,6 +165,7 @@ def league_season_command(
                         "coarse": gaps.coarse,
                         "claims_unrecorded": gaps.claims_unrecorded,
                     },
+                    "swap_points": _swap_points_metadata(result),
                     "qualifiers": result.qualifiers,
                 },
                 file=stdout,
@@ -156,6 +173,42 @@ def league_season_command(
             return
 
         _render(result)
+
+
+async def _fetch_swap_points(season: str, through: int) -> dict[int, dict[int, int]] | None:
+    """Every player's points for GW1 to `through`, or None when the dataset can't be reached.
+
+    Only gameweeks the ledger has reached are asked for, and the recap records
+    only finished gameweeks, so nothing in progress is read. Degrades to None
+    rather than failing the command: the other measures need no network.
+    """
+    from fpl_cli.api.core_insights import CoreInsightsClient, make_core_insights_fetcher
+
+    try:
+        async with CoreInsightsClient(make_core_insights_fetcher(), seasons=(season,)) as client:
+            return await client.get_gameweek_points(range(1, through + 1))
+    except httpx.HTTPError as exc:
+        logger.warning("Could not fetch player points for swap value: %s", exc)
+        return None
+
+
+def _swap_points_metadata(result: LeagueSeason) -> dict[str, object] | None:
+    if result.swaps is None:
+        return None
+    from fpl_cli.services.league_season_swaps import POINTS_SOURCE
+
+    coverage = result.swaps.coverage
+    return {
+        "source": POINTS_SOURCE,
+        "reachable": not coverage.unreachable,
+        "gameweeks": coverage.usable,
+        "unpublished": coverage.unpublished,
+        "disagreeing": [
+            {"gameweek": gw, "players": count} for gw, count in sorted(coverage.disagreeing.items())
+        ],
+        "uncoded_moves": coverage.uncoded_moves,
+        "closed_loops": coverage.closed_loops,
+    }
 
 
 def _render(result: LeagueSeason) -> None:
@@ -255,6 +308,9 @@ def _render(result: LeagueSeason) -> None:
             )
         console.print(table)
 
+    if result.swaps is not None and result.swaps.moves:
+        _render_swaps(result)
+
     error_console.print()
     for line in result.qualifiers:
         error_console.print(f"[dim]{rich_escape(line)}[/dim]")
@@ -262,3 +318,44 @@ def _render(result: LeagueSeason) -> None:
 
 def _num(value: float | None) -> str:
     return "-" if value is None else f"{value:.1f}"
+
+
+def _move_label(name_in: str, name_out: str, gameweek: int, value: int | None) -> str:
+    signed = "?" if value is None else f"{value:+d}"
+    return f"{name_in} for {name_out} GW{gameweek} ({signed})"
+
+
+def _render_swaps(result: LeagueSeason) -> None:
+    table = Table(title="Waiver and free-agent moves", show_header=True, header_style="bold")
+    table.add_column("Manager")
+    table.add_column("Moves", justify="right")
+    table.add_column("Net", justify="right")
+    table.add_column("Hit rate", justify="right")
+    table.add_column("Best")
+    table.add_column("Worst")
+    table.add_column("Regret*", justify="right")
+    for m in result.managers:
+        sw = m.swaps
+        if sw is None:
+            continue
+        table.add_row(
+            rich_escape(m.manager_name),
+            str(sw.moves) if sw.measured == sw.moves else f"{sw.measured} of {sw.moves}",
+            "-" if sw.total is None else f"{sw.total:+d}",
+            "-" if sw.hit_rate is None else f"{sw.hit_rate:.0%}",
+            "-" if sw.best is None else rich_escape(_move_label(
+                sw.best.player_in.name, sw.best.player_out.name, sw.best.gameweek, sw.best.value,
+            )),
+            "-" if sw.worst is None else rich_escape(_move_label(
+                sw.worst.player_in.name, sw.worst.player_out.name, sw.worst.gameweek,
+                sw.worst.value,
+            )),
+            "-" if sw.regret_total is None else f"{sw.regret_total:+d}",
+        )
+    console.print(table)
+    error_console.print(
+        "[dim]Net: the incoming player's points while he stayed, minus the outgoing player's "
+        "over the same gameweeks. * Regret: what the players let go have scored since, minus "
+        "what their squad places produced; positive means keeping them would have done "
+        "better.[/dim]",
+    )
