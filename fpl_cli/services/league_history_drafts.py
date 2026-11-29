@@ -197,23 +197,49 @@ def _load_snapshot(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     return stored, None
 
 
-def held_draft_gameweeks(season: str, league_id: int) -> tuple[list[int], int]:
-    """The gameweek each snapshotted draft came into force, and how many snapshots can't say.
+@dataclass(frozen=True)
+class HeldDraftGameweeks:
+    """When each recorded draft came into force, as the swap measures need it.
 
-    Read from each snapshot's `league_draft.event`, the gameweek its squads
-    first played. A manual capture has no `league_draft` and an unreadable
-    file no content, so neither can be placed; they are counted instead. A
-    draft never snapshotted is invisible here: callers say so rather than
-    assume there was none.
+    `gameweeks` holds each recorded draft's `league_draft.event`, the gameweek
+    its squads first played. `unplaced` counts recorded drafts that can't say:
+    a manual capture with no `league_draft`, or a file that can't be read.
+    `recorded` counts every draft file found, lost-draft markers included, so
+    zero means no draft was recorded at all -- a redraft would be invisible,
+    which callers say rather than assume there was none.
+    """
+
+    gameweeks: list[int]
+    unplaced: int
+    recorded: int
+
+
+def _marker_event(path: Path) -> int | None:
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    league_draft = stored.get(LEAGUE_DRAFT_KEY) if isinstance(stored, dict) else None
+    return api_id(league_draft.get("event")) if isinstance(league_draft, dict) else None
+
+
+def held_draft_gameweeks(season: str, league_id: int) -> HeldDraftGameweeks:
+    """The gameweek each recorded draft came into force.
+
+    Read from the snapshots and from the lost-draft markers beside them: a
+    draft whose picks were gone before any was saved still came into force,
+    and its marker records when. A directory that can't be listed reads as no
+    draft recorded.
     """
     directory = draft_snapshot_dir(season, league_id)
     try:
-        paths = sorted(directory.glob("draft-*.json"))
+        snapshots = sorted(directory.glob("draft-*.json"))
+        markers = sorted(directory.glob("lost-draft-*.json"))
     except OSError:
-        return [], 0
+        return HeldDraftGameweeks([], 0, 0)
     gameweeks: set[int] = set()
     unplaced = 0
-    for path in paths:
+    for path in snapshots:
         stored, _problem = _load_snapshot(path)
         league_draft = stored.get(LEAGUE_DRAFT_KEY) if stored else None
         event = api_id(league_draft.get("event")) if isinstance(league_draft, dict) else None
@@ -221,7 +247,13 @@ def held_draft_gameweeks(season: str, league_id: int) -> tuple[list[int], int]:
             unplaced += 1
         else:
             gameweeks.add(event)
-    return sorted(gameweeks), unplaced
+    for path in markers:
+        event = _marker_event(path)
+        if event is None:
+            unplaced += 1
+        else:
+            gameweeks.add(event)
+    return HeldDraftGameweeks(sorted(gameweeks), unplaced, len(snapshots) + len(markers))
 
 
 def _stored_picks(path: Path, draft_id: int) -> tuple[Counter[str] | None, str | None]:

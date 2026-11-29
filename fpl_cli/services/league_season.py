@@ -701,9 +701,14 @@ def _swap_qualifiers(swaps: LeagueSwaps) -> list[str]:
         )
     if swaps.unplaced_drafts:
         lines.append(
-            f"{swaps.unplaced_drafts} saved draft snapshot(s) don't record the gameweek they "
-            f"came into force, so a redraft there could not be placed and swap windows may run "
-            f"across it.",
+            f"{swaps.unplaced_drafts} saved draft record(s) can't be read or don't say which "
+            f"gameweek they came into force, so a redraft there could not be placed and swap "
+            f"windows may run across it.",
+        )
+    if not swaps.drafts_recorded:
+        lines.append(
+            "No draft is recorded for this season, so a redraft could not be seen; if one was "
+            "held, swap windows run across it.",
         )
     if swaps.moves:
         lines.append(
@@ -851,11 +856,12 @@ def build_league_season(
 
     swaps: LeagueSwaps | None = None
     if is_draft and managers:
-        redrafts, unplaced_drafts = held_draft_gameweeks(store.season, store.league_id)
+        drafts = held_draft_gameweeks(store.season, store.league_id)
         swaps = build_swaps(
             swap_ledger, swap_points,
             through_gameweek=through_gameweek, start_gameweek=start_gameweek, names=names,
-            redrafts=redrafts, unplaced_drafts=unplaced_drafts,
+            redrafts=drafts.gameweeks, unplaced_drafts=drafts.unplaced,
+            drafts_recorded=drafts.recorded > 0,
         )
         managers = [
             dataclasses.replace(m, swaps=swaps.by_manager.get(m.manager_key)) for m in managers

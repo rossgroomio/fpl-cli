@@ -79,10 +79,11 @@ class SwapMove:
     was held, less any without usable points, which are in
     `skipped_gameweeks`. A gameweek with no recorded squad for the manager
     inside his stay counts -- nothing says he left -- but one at the end of
-    it does not. `still_held` says he was in the squad at the end of the
-    window. `value` is None when either player has no points row in a
-    gameweek that was otherwise usable, and when no gameweek of the stay had
-    usable points at all: nothing was measured, which is not a measured zero.
+    it does not. `still_held` says he was in the squad through the last
+    gameweek measured; a stay a redraft cut short is never still held.
+    `value` is None when either player has no points row in a gameweek
+    that was otherwise usable, and when no gameweek of the stay had usable
+    points at all: nothing was measured, which is not a measured zero.
     `continues_place` is True when the player let go was himself brought in
     by an earlier move in the same squad place, whose regret already covers
     this one's stretch.
@@ -162,6 +163,9 @@ class LeagueSwaps:
     redrafts: list[int] = field(default_factory=list)
     # Saved draft snapshots that don't say which gameweek they came into force.
     unplaced_drafts: int = 0
+    # Draft: whether any draft was recorded at all. When none was, a redraft
+    # is invisible and every window may run across one. True for classic.
+    drafts_recorded: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +402,7 @@ def build_swaps(
     names: Mapping[int, str],
     redrafts: Sequence[int] = (),
     unplaced_drafts: int = 0,
+    drafts_recorded: bool = True,
 ) -> LeagueSwaps:
     """Measure every recorded move.
 
@@ -439,9 +444,11 @@ def build_swaps(
     measured_moves: list[SwapMove] = []
     for move in ordered:
         squads = ledger.squads.get(move.manager_key, {})
-        held, still_held = _held_window(
-            squads, move.player_in.code, move.gameweek, window_end(move.gameweek),
-        )
+        end = window_end(move.gameweek)
+        held, still_held = _held_window(squads, move.player_in.code, move.gameweek, end)
+        # A stay cut short by a redraft ended there, whoever the redraft
+        # handed him to: he is not still held on the waiver move's account.
+        still_held = still_held and end == through_gameweek
         counted = [gw for gw in held if gw in usable]
         skipped = [gw for gw in held if gw not in usable]
         in_points = out_points = value = None
@@ -504,6 +511,7 @@ def build_swaps(
         by_manager=by_manager, moves=measured_moves, coverage=coverage,
         redrafts=[r for r in sorted(set(redrafts)) if start_gameweek < r <= through_gameweek],
         unplaced_drafts=unplaced_drafts,
+        drafts_recorded=drafts_recorded,
     )
 
 

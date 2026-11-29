@@ -223,6 +223,7 @@ def _swap_points_metadata(result: LeagueSeason) -> dict[str, object] | None:
         "closed_loops": coverage.closed_loops,
         "redrafts": result.swaps.redrafts,
         "unplaced_drafts": result.swaps.unplaced_drafts,
+        "drafts_recorded": result.swaps.drafts_recorded,
     }
 
 
