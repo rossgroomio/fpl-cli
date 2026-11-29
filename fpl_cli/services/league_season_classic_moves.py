@@ -24,7 +24,10 @@ way the draft side contracts a chain (#522):
 Every collapsed gameweek is reconciled against the change between the
 recorded squads, position for position, before its moves are used: one whose
 record does not account for exactly that change is set aside and named,
-rather than measured on a pairing that cannot be right.
+rather than measured on a pairing that cannot be right. So is a gameweek whose
+squad changed with no transfer listed, and one with transfers but no recorded
+squad on one side to check them against (`unchecked`): a gameweek the ledger
+holds only coarsely cannot say whether it was a free hit.
 """
 
 from __future__ import annotations
@@ -90,6 +93,9 @@ def read_classic_transfers(
 ) -> ClassicTransferRead:
     read = ClassicTransferRead()
     for row in rows:
+        if not isinstance(row, Mapping):
+            read.unplaced += 1
+            continue
         gameweek = api_id(row.get("event"))
         time = api_time(row.get("time"))
         out_id, in_id = api_id(row.get("element_out")), api_id(row.get("element_in"))

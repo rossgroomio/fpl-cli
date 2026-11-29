@@ -143,10 +143,14 @@ class ManagerSwaps:
     regret_measured: int
     regret_total: int | None
     worst_regret: SwapMove | None
-    # Classic only: every hit taken in the gameweeks read, and the total net
-    # of them. None for draft, which has no hits.
+    # Classic only: every hit recorded in the gameweeks read, and the total net
+    # of them. None for draft, which has no hits, and `net_total` is None for a
+    # manager with a gameweek set aside or a move in a gameweek whose hit was
+    # not recorded: the gain does not cover the weeks the hits do. `set_aside`
+    # are the gameweeks whose transfers were set aside, for any reason.
     hits: int | None = None
     net_total: int | None = None
+    set_aside: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -165,8 +169,13 @@ class SwapCoverage:
     uncoded_moves: int = 0
     closed_loops: int = 0
     # Classic: (manager_key, gameweek) whose collapsed transfers did not
-    # account for the change of recorded squad, so their moves were set aside.
+    # account for the change of recorded squad, or whose squad changed with no
+    # transfer listed at all, so their moves were set aside.
     unreconciled: list[tuple[int, int]] = field(default_factory=list)
+    # Classic: (manager_key, gameweek) with transfers but no recorded squad on
+    # one side to check them against (the gameweek, or the one before it, was
+    # not captured in detail), so their moves were set aside unchecked.
+    unchecked: list[tuple[int, int]] = field(default_factory=list)
     # Classic: managers whose transfer history could not be fetched.
     transfers_missing: list[int] = field(default_factory=list)
     # Classic: why no transfer history was read at all, or None.
@@ -230,6 +239,7 @@ class SwapLedger:
     hits: dict[int, dict[int, int]] = field(default_factory=dict)
     free_hits: dict[int, set[int]] = field(default_factory=dict)
     unreconciled: list[tuple[int, int]] = field(default_factory=list)
+    unchecked: list[tuple[int, int]] = field(default_factory=list)
     transfers_missing: list[int] = field(default_factory=list)
     transfers_unavailable: str | None = None
     unplaced_transfers: int = 0
@@ -306,6 +316,24 @@ class SwapLedger:
             ))
 
 
+    def _squad_before(self, key: int, gameweek: int) -> frozenset[int] | None:
+        """The squad a manager held going into `gameweek`, or None across a gap.
+
+        The nearest recorded squad before it, stepping over a Free Hit
+        gameweek (a one-week detour whose squad is not recorded). Any other
+        gameweek without a recorded squad is a gap: transfers made across it
+        cannot be told apart from this gameweek's, so there is no squad to
+        check this gameweek's own against.
+        """
+        squads = self.squads.get(key, {})
+        free_hits = self.free_hits.get(key, set())
+        for earlier in range(gameweek - 1, 0, -1):
+            if earlier in squads:
+                return squads[earlier]
+            if earlier not in free_hits:
+                return None
+        return None
+
     def add_classic_moves(
         self,
         key: int,
@@ -318,24 +346,37 @@ class SwapLedger:
 
         Only gameweeks inside the span are read, and never a Free Hit's. Each
         gameweek is reconciled against the change between the squad held
-        before it and the one recorded in it; a gameweek that does not
-        reconcile is set aside whole and named.
+        before it and the one recorded in it, and is set aside whole, and
+        named, when:
+
+        - its transfers do not account for exactly that change;
+        - its squad changed and FPL lists no transfer for it at all, which
+          is what an empty, truncated or unreadable history looks like; or
+        - it has transfers but no recorded squad on one side to check them
+          against (`unchecked`), so nothing says they are right.
         """
         from fpl_cli.services.league_season_classic_moves import collapse_gameweek, reconciles
 
         self.unplaced_transfers += read.unplaced
         squads = self.squads.get(key, {})
-        for gameweek in sorted(read.by_gameweek):
-            if not start_gameweek <= gameweek <= through_gameweek:
+        free_hits = self.free_hits.get(key, set())
+        for gameweek in sorted(set(read.by_gameweek) | set(squads)):
+            if not start_gameweek <= gameweek <= through_gameweek or gameweek in free_hits:
                 continue
-            if gameweek in self.free_hits.get(key, set()):
+            before = self._squad_before(key, gameweek)
+            after = squads.get(gameweek)
+            transfers = read.by_gameweek.get(gameweek)
+            if transfers is None:
+                if before is not None and after is not None and before != after:
+                    self.unreconciled.append((key, gameweek))
                 continue
-            moves, closed = collapse_gameweek(read.by_gameweek[gameweek])
+            moves, closed = collapse_gameweek(transfers)
             self.closed_loops += closed
-            before = next(
-                (squads[g] for g in range(gameweek - 1, 0, -1) if g in squads), None,
-            )
-            if reconciles(moves, before, squads.get(gameweek)) is False:
+            verdict = reconciles(moves, before, after)
+            if verdict is None:
+                self.unchecked.append((key, gameweek))
+                continue
+            if not verdict:
                 self.unreconciled.append((key, gameweek))
                 continue
             for m in moves:
@@ -498,6 +539,7 @@ def build_swaps(
     coverage = dataclasses.replace(
         check_points(ledger, points, gameweeks),
         unreconciled=sorted(ledger.unreconciled),
+        unchecked=sorted(ledger.unchecked),
         transfers_missing=sorted(ledger.transfers_missing),
         transfers_unavailable=ledger.transfers_unavailable,
         unplaced_transfers=ledger.unplaced_transfers,
@@ -592,6 +634,9 @@ def build_swaps(
             ),
         ))
 
+    set_aside: dict[int, set[int]] = {}
+    for key, gw in [*coverage.unreconciled, *coverage.unchecked]:
+        set_aside.setdefault(key, set()).add(gw)
     by_manager = {
         key: _summarise(
             sorted(ledger.move_gameweeks.get(key, [])),
@@ -604,6 +649,7 @@ def build_swaps(
             hits=(
                 sum(ledger.hits[key].values()) if key in ledger.hits else None
             ),
+            set_aside=sorted(set_aside.get(key, ())),
         )
         for key in names
     }
@@ -621,6 +667,7 @@ def _rank(move: SwapMove, value: int) -> tuple[int, int, int]:
 
 def _summarise(
     gameweeks: list[int], moves: Sequence[SwapMove], *, unreachable: bool, hits: int | None = None,
+    set_aside: Sequence[int] = (),
 ) -> ManagerSwaps:
     valued = [m for m in moves if m.value is not None]
     # Best and worst rest on firm pairings only: an unfirm move's value is
@@ -634,7 +681,10 @@ def _summarise(
     # the regret of the move that started it.
     places = [m for m in regretted if not m.continues_place]
     regret_values = [m.regret.value for m in places if m.regret.value is not None]
-    total = None if unreachable or (moves and not valued) else sum(values)
+    # A manager whose every transfer gameweek was set aside has no moves here
+    # because nothing was measured, which is not the same as having made none.
+    unmeasured = unreachable or (bool(set_aside) and not moves)
+    total = None if unmeasured or (moves and not valued) else sum(values)
     return ManagerSwaps(
         gameweeks=gameweeks,
         moves=len(moves),
@@ -648,14 +698,23 @@ def _summarise(
         worst=min(ranked, key=lambda m: (cast("int", m.value), m.gameweek, m.player_in.code),
                   default=None),
         regret_measured=len(places),
-        regret_total=None if unreachable or (moves and not places) else sum(regret_values),
+        regret_total=None if unmeasured or (moves and not places) else sum(regret_values),
+        # Like best and worst, only a firm pairing can be named: the regret of
+        # an unfirm one rests on which of two interchangeable players was sold.
         worst_regret=max(
-            (m for m in regretted if cast("int", m.regret.value) > 0),
+            (m for m in regretted if m.firm and cast("int", m.regret.value) > 0),
             key=lambda m: _rank(m, cast("int", m.regret.value)),
             default=None,
         ),
         hits=hits,
-        net_total=None if hits is None or total is None else total - hits,
+        # Net only where the gain covers the weeks the hits do: a gameweek set
+        # aside, or a move whose gameweek has no recorded hit, leaves it open.
+        net_total=(
+            None if hits is None or total is None or set_aside
+            or any(m.week_hit is None for m in moves)
+            else total - hits
+        ),
+        set_aside=list(set_aside),
     )
 
 
@@ -698,6 +757,7 @@ def serialize_manager_swaps(swaps: ManagerSwaps) -> dict[str, object]:
         ),
         "hits": swaps.hits,
         "net_total": swaps.net_total,
+        "set_aside": swaps.set_aside,
     }
 
 

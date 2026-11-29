@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from fpl_cli.models.league_history import LedgerPlayer
 from fpl_cli.services.league_history import LeagueHistoryStore
 from fpl_cli.services.league_season import build_league_season
@@ -131,13 +133,26 @@ def _row(t: tuple[int, int, int], seconds: float = 0.0) -> dict:
 
 
 def _season(squads: dict[int, list[int]], *, chips: dict[int, str] | None = None,
-            hits: dict[int, int] | None = None):
+            hits: dict[int, int | None] | None = None, coarse: set[int] | None = None,
+            unknown: set[int] | None = None):
+    """One manager's ledger. A gameweek in `coarse` holds headline numbers only
+    (no squad, so no chip either) and one in `unknown` is a failed capture;
+    `hits` of None records no cost for that gameweek."""
     store = LeagueHistoryStore("2026-27", "classic", 1)
     for gw, codes in squads.items():
-        store.append_rows(gw, [make_history_row(
-            gameweek=gw, manager_key=1, gross_points=40, squad=_squad(codes),
-            transfer_cost=(hits or {}).get(gw, 0), active_chip=(chips or {}).get(gw),
-        )])
+        if gw in (coarse or set()):
+            row = make_history_row(
+                gameweek=gw, manager_key=1, tier="coarse", gross_points=40, transfer_cost=0,
+            )
+        elif gw in (unknown or set()):
+            row = make_history_row(gameweek=gw, manager_key=1, capture_status="unknown")
+        else:
+            row = make_history_row(
+                gameweek=gw, manager_key=1, gross_points=40, squad=_squad(codes),
+                transfer_cost=(hits or {}).get(gw, 0),
+                active_chip=(chips or {}).get(gw),
+            )
+        store.append_rows(gw, [row])
     return store
 
 
@@ -213,3 +228,216 @@ class TestSweep:
 
         assert result.swaps.coverage.transfers_missing == [1]
         assert result.managers[0].swaps.total is None
+
+    def test_a_manager_whose_only_transfers_were_set_aside_is_not_a_measured_zero(self):
+        store = _season({1: BASE, 2: _with(BASE, 105, 900)}, hits={2: 8})
+        codes = set(BASE) | {900, 901}
+        read = read_classic_transfers([_row((105, 901, 2))], _lookup(codes))
+
+        result = build_league_season(
+            store, 2, swap_points=_points(range(1, 3), codes), classic_transfers={1: read},
+        )
+
+        summary = result.managers[0].swaps
+        assert summary.set_aside == [2]
+        assert summary.total is None
+        assert summary.regret_total is None
+        assert summary.net_total is None
+        assert summary.hits == 8
+
+    def test_net_is_withheld_when_a_gameweek_with_a_hit_was_set_aside(self):
+        gw2 = _with(BASE, 105, 900)
+        store = _season({1: BASE, 2: gw2, 3: _with(gw2, 106, 902)}, hits={3: 8})
+        codes = set(BASE) | {900, 901, 902}
+        # GW3's transfer names 901, the squad shows 902: set aside, hit and all.
+        read = read_classic_transfers(
+            [_row((105, 900, 2)), _row((106, 901, 3))], _lookup(codes),
+        )
+
+        result = build_league_season(
+            store, 3, swap_points=_points(range(1, 4), codes), classic_transfers={1: read},
+        )
+
+        summary = result.managers[0].swaps
+        assert summary.total is not None and summary.moves == 1
+        assert summary.set_aside == [3]
+        assert summary.hits == 8
+        assert summary.net_total is None
+
+    def test_net_is_withheld_for_a_move_in_a_gameweek_with_no_recorded_hit(self):
+        store = _season({1: BASE, 2: _with(BASE, 105, 900)}, hits={2: None})
+        codes = set(BASE) | {900}
+        read = read_classic_transfers([_row((105, 900, 2))], _lookup(codes))
+
+        result = build_league_season(
+            store, 2, swap_points=_points(range(1, 3), codes), classic_transfers={1: read},
+        )
+
+        summary = result.managers[0].swaps
+        assert summary.total is not None
+        assert result.swaps.moves[0].week_hit is None
+        assert summary.net_total is None
+
+    def test_a_squad_that_changed_with_no_transfers_listed_is_set_aside(self):
+        # An empty list, a truncated one, and a list whose rows were all
+        # unplaced look the same: the squad moved and FPL names nothing.
+        store = _season({1: BASE, 2: _with(BASE, 105, 900)}, hits={2: 4})
+        codes = set(BASE) | {900}
+
+        result = build_league_season(
+            store, 2, swap_points=_points(range(1, 3), codes),
+            classic_transfers={1: read_classic_transfers([], _lookup(codes))},
+        )
+
+        assert result.swaps.coverage.unreconciled == [(1, 2)]
+        summary = result.managers[0].swaps
+        assert summary.total is None and summary.net_total is None
+        assert summary.hits == 4
+        assert any("none are listed" in q for q in result.qualifiers)
+
+    def test_a_truncated_history_names_the_gameweek_it_lost(self):
+        gw2 = _with(BASE, 105, 900)
+        store = _season({1: BASE, 2: gw2, 3: _with(gw2, 106, 901)})
+        codes = set(BASE) | {900, 901}
+        read = read_classic_transfers([_row((105, 900, 2))], _lookup(codes))
+
+        result = build_league_season(
+            store, 3, swap_points=_points(range(1, 4), codes), classic_transfers={1: read},
+        )
+
+        assert result.swaps.coverage.unreconciled == [(1, 3)]
+        assert [(m.player_out.code, m.player_in.code) for m in result.swaps.moves] == [(105, 900)]
+
+    @pytest.mark.parametrize("variant", ["missing", "coarse", "unknown"])
+    def test_a_gap_in_the_ledger_leaves_both_sides_unchecked_not_blamed(self, variant):
+        # GW2 holds no squad (never captured, headline numbers only, or a failed
+        # capture), so neither GW2's transfers nor GW3's, which are measured
+        # against the last recorded squad, have anything to be checked against.
+        gw3 = _with(_with(BASE, 105, 900), 106, 901)
+        squads = {1: BASE, 2: BASE, 3: gw3}
+        if variant == "missing":
+            del squads[2]
+        store = _season(
+            squads, coarse={2} if variant == "coarse" else None,
+            unknown={2} if variant == "unknown" else None,
+        )
+        codes = set(BASE) | {900, 901}
+        read = read_classic_transfers(
+            [_row((105, 900, 2)), _row((106, 901, 3))], _lookup(codes),
+        )
+
+        result = build_league_season(
+            store, 3, swap_points=_points(range(1, 4), codes), classic_transfers={1: read},
+        )
+
+        coverage = result.swaps.coverage
+        assert coverage.unchecked == [(1, 2), (1, 3)]
+        assert coverage.unreconciled == []
+        assert result.swaps.moves == []
+        assert any("no recorded squad on one side" in q for q in result.qualifiers)
+        assert not any("don't account for the change" in q for q in result.qualifiers)
+
+    @pytest.mark.parametrize("row", ["coarse", "unknown"])
+    def test_a_free_hit_week_the_ledger_cannot_name_is_not_counted_as_moves(self, row):
+        # GW3 was a free hit, but its row holds no chip. Counted as ordinary
+        # transfers, its pick 901 would be one move in GW3 and, bought again
+        # for real in GW4, a second over the same stay.
+        after = _with(BASE, 105, 900)
+        real = _with(after, 108, 901)
+        squads = {1: BASE, 2: after, 3: after, 4: real}
+        store = _season(
+            squads, coarse={3} if row == "coarse" else None,
+            unknown={3} if row == "unknown" else None,
+        )
+        codes = set(BASE) | {900, 901, 902}
+        read = read_classic_transfers(
+            [_row((105, 900, 2)), _row((106, 901, 3)), _row((107, 902, 3), seconds=90),
+             _row((108, 901, 4))],
+            _lookup(codes),
+        )
+
+        result = build_league_season(
+            store, 4, swap_points=_points(range(1, 5), codes), classic_transfers={1: read},
+        )
+
+        assert result.swaps.coverage.unchecked == [(1, 3), (1, 4)]
+        assert [(m.player_out.code, m.player_in.code) for m in result.swaps.moves] == [(105, 900)]
+        assert result.managers[0].swaps.net_total is None
+
+    def test_a_recorded_free_hit_still_lets_the_next_real_move_through(self):
+        # The control for the two above: with the chip on the row, GW3 is
+        # skipped and GW4's transfer reconciles against the pre-free-hit squad.
+        after = _with(BASE, 105, 900)
+        real = _with(after, 108, 901)
+        store = _season({1: BASE, 2: after, 3: _with(after, 106, 901), 4: real},
+                        chips={3: "freehit"})
+        codes = set(BASE) | {900, 901}
+        read = read_classic_transfers(
+            [_row((105, 900, 2)), _row((106, 901, 3)), _row((108, 901, 4))], _lookup(codes),
+        )
+
+        result = build_league_season(
+            store, 4, swap_points=_points(range(1, 5), codes), classic_transfers={1: read},
+        )
+
+        assert result.swaps.coverage.unchecked == []
+        assert [(m.player_out.code, m.player_in.code) for m in result.swaps.moves] == [
+            (105, 900), (108, 901),
+        ]
+
+    def test_worst_regret_never_names_an_unfirm_pairing(self):
+        gw2 = _with(_with(BASE, 105, 900), 106, 901)
+        store = _season({1: BASE, 2: gw2, 3: gw2})
+        codes = set(BASE) | {900, 901}
+        read = read_classic_transfers(
+            [_row((105, 900, 2)), _row((106, 901, 2), seconds=0.1)], _lookup(codes),
+        )
+        # The players sold go on to score; the ones bought score what the ledger
+        # recorded for them, a point a week.
+        extra = {(gw, c): 10 for gw in (2, 3) for c in (105, 106)}
+
+        result = build_league_season(
+            store, 3, swap_points=_points(range(1, 4), codes, extra),
+            classic_transfers={1: read},
+        )
+
+        summary = result.managers[0].swaps
+        assert all(not m.firm for m in result.swaps.moves)
+        assert summary.worst_regret is None
+        assert summary.regret_total is not None and summary.regret_total > 0
+
+    def test_nineteen_managers_read_the_same_in_any_order(self):
+        keys = list(range(1, 20))
+        codes = set(BASE) | {900 + k for k in keys}
+
+        def build(order: list[int]):
+            store = LeagueHistoryStore("2026-27", "classic", 1)
+            reads = {}
+            for gw in (1, 2, 3):
+                rows = []
+                for k in order:
+                    out = BASE[5 + k % 8]
+                    squad = _with(BASE, out, 900 + k) if gw >= 2 else BASE
+                    rows.append(make_history_row(
+                        gameweek=gw, manager_key=k, manager_name=f"Manager {k}",
+                        gross_points=40 + k, squad=_squad(squad),
+                        transfer_cost=4 if gw == 2 and k % 3 == 0 else 0,
+                    ))
+                store.append_rows(gw, rows)
+            for k in order:
+                out = BASE[5 + k % 8]
+                reads[k] = read_classic_transfers([_row((out, 900 + k, 2))], _lookup(codes))
+            return build_league_season(
+                store, 3, swap_points=_points(range(1, 4), codes), classic_transfers=reads,
+            )
+
+        forward, backward = build(keys), build(list(reversed(keys)))
+
+        assert len(forward.managers) == 19
+        assert forward.swaps.coverage.unreconciled == [] == forward.swaps.coverage.unchecked
+        assert [(m.manager_key, m.swaps) for m in forward.managers] == [
+            (m.manager_key, m.swaps) for m in backward.managers
+        ]
+        assert forward.swaps.moves == backward.swaps.moves
+        # Every point is one, so each gain is level and the net is the hit alone.
+        assert {m.swaps.net_total for m in forward.managers} == {0, -4}

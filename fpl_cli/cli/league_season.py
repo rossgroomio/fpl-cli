@@ -33,6 +33,7 @@ from fpl_cli.cli._json import (
     output_format_option,
 )
 from fpl_cli.season import is_season_label, season_label
+from fpl_cli.utils.gameweek import format_gameweek_list
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -264,13 +265,17 @@ async def _fetch_classic_transfers(
                 async with gate:
                     try:
                         rows = await client.get_manager_transfers(entry_id)
-                    except (httpx.HTTPError, ValueError) as exc:
-                        logger.warning("Could not fetch transfers for entry %s: %s", entry_id, exc)
+                        # An error body is a dict and a missing one is None: both are a
+                        # failed fetch, not a manager with no transfers.
+                        if not isinstance(rows, list):
+                            raise ValueError(f"expected a list, got {type(rows).__name__}")
+                        return key, read_classic_transfers(rows, lookup)
+                    except (httpx.HTTPError, OSError, ValueError) as exc:
+                        logger.warning("Could not read transfers for entry %s: %s", entry_id, exc)
                         return key, None
-                return key, read_classic_transfers(rows, lookup)
 
             results = await asyncio.gather(*(_one(k, e) for k, e in sorted(entries.items())))
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, OSError, ValueError) as exc:
         logger.warning("Could not fetch the player list for classic swap value: %s", exc)
         return None
     return {key: read for key, read in results if read is not None}
@@ -298,6 +303,9 @@ def _swap_points_metadata(result: LeagueSeason) -> dict[str, object] | None:
         "drafts_recorded": result.swaps.drafts_recorded,
         "unreconciled": [
             {"manager_key": key, "gameweek": gw} for key, gw in coverage.unreconciled
+        ],
+        "unchecked": [
+            {"manager_key": key, "gameweek": gw} for key, gw in coverage.unchecked
         ],
         "transfers_missing": coverage.transfers_missing,
         "transfers_unavailable": coverage.transfers_unavailable,
@@ -402,7 +410,10 @@ def _render(result: LeagueSeason) -> None:
             )
         console.print(table)
 
-    if result.swaps is not None and result.swaps.moves:
+    if result.swaps is not None and (
+        result.swaps.moves
+        or any(m.swaps is not None and (m.swaps.set_aside or m.swaps.hits) for m in result.managers)
+    ):
         _render_swaps(result)
 
     error_console.print()
@@ -437,9 +448,12 @@ def _render_swaps(result: LeagueSeason) -> None:
         sw = m.swaps
         if sw is None:
             continue
+        count = str(sw.moves) if sw.measured == sw.moves else f"{sw.measured} of {sw.moves}"
+        if sw.set_aside:
+            count = f"{count} ({format_gameweek_list(sw.set_aside)} set aside)"
         row = [
             rich_escape(m.manager_name),
-            str(sw.moves) if sw.measured == sw.moves else f"{sw.measured} of {sw.moves}",
+            count,
             "-" if sw.total is None else f"{sw.total:+d}",
         ]
         if classic:

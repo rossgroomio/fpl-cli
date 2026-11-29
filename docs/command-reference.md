@@ -2072,13 +2072,20 @@ to — a chain end to end, a player sold and bought back in the same slot to no 
 back in another slot handing that slot's place to whoever was sold for him — and a free hit's
 transfers are not moves at all; its gameweek is left out of every stay, since that squad was
 not the one held. Each collapsed gameweek must account for exactly the change between the
-recorded squads, or its moves are set aside and named (`unreconciled`). A move is **firm** when
+recorded squads, or its moves are set aside and named: `unreconciled` for a gameweek whose
+transfers disagree with the squad change, or whose squad changed with no transfer listed at all
+(an empty or truncated history); `unchecked` for one with transfers but no recorded squad on one
+side to check them against, because that gameweek or the one before it was never captured in
+detail (which also means a free hit there could not be told from ordinary transfers). A manager's
+`set_aside` lists their gameweeks set aside. A move is **firm** when
 FPL's record settles which player replaced which: no other transfer in its position was
 confirmed with it (transfers confirmed together share a timestamp). Moves confirmed together in
 one position, which includes every multi-move wildcard position, pair in the order FPL lists
-them: they count towards totals but are never a best or worst move. Each move carries its
-gameweek's hit (`week_hit`), and each manager's `net_total` takes every hit in the span off
-the total once.
+them: they count towards totals but are never a best, worst or worst-regret move. Each move
+carries its gameweek's hit (`week_hit`), and each manager's `net_total` takes every hit in the
+span off the total once. `hits` is every hit recorded in the span; `net_total` is `null` for a
+manager with a gameweek set aside, or a counted move in a gameweek with no recorded hit, because
+the gain and the hits would then cover different gameweeks.
 
 **A gameweek that could not be measured is named, never scored as zero.** Every measure
 carries the gameweeks it covers, and gameweeks never captured, unreadable, reaching nobody,
@@ -2112,13 +2119,14 @@ classic. `data.swaps[]` has one entry per move with `manager_key`, `manager_name
 `place_points`, `value`, `followed_codes`, `place_lost_at`) — and each manager's `swaps`
 (`gameweeks` read, `moves`, `measured`, `total`, `wins`, `losses`, `level`, `hit_rate`,
 `best`, `worst`, `regret_measured` (squad places, not moves), `regret_total`, `worst_regret`,
-and for classic `hits` and `net_total`); the totals are `null`, never `0`, for a classic
-manager whose transfer history could not be read. `metadata` carries `season`, `fpl_format`, `league_id`, `gameweek` (the through
+and for classic `hits`, `net_total` and `set_aside`); the totals are `null`, never `0`, for a
+classic manager whose transfer history could not be read or whose every transfer gameweek was
+set aside. `metadata` carries `season`, `fpl_format`, `league_id`, `gameweek` (the through
 point), `start_gameweek`, `manager_count`, `score_basis`, `hindsight_measures`, `gaps`
 (`uncaptured`, `unreadable`, `unreached`, `coarse`, `claims_unrecorded`), `swap_points`
 (`source`, `reachable`, `gameweeks` usable, `unpublished`, `unverified`, `disagreeing[]`,
 `uncoded_moves`, `closed_loops`, `redrafts`, `unplaced_drafts`, `drafts_recorded`, and for classic `unreconciled[]`,
-`transfers_missing`, `transfers_unavailable`, `unplaced_transfers`) and `qualifiers` —
+`unchecked[]`, `transfers_missing`, `transfers_unavailable`, `unplaced_transfers`) and `qualifiers` —
 the sentences printed beneath the tables. Exits 1 with the shared `{"command", "error"}`
 envelope when no league id is configured for the format, or the season label is malformed.
 

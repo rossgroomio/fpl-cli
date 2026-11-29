@@ -697,14 +697,25 @@ def _swap_qualifiers(swaps: LeagueSwaps) -> list[str]:
             f"fetched, so their swap measures are left out rather than scored as zero.",
         )
     if coverage.unreconciled:
-        by_gw: dict[int, int] = {}
-        for _, gw in coverage.unreconciled:
-            by_gw[gw] = by_gw.get(gw, 0) + 1
         lines.append(
             f"{len(coverage.unreconciled)} manager-gameweek(s) "
-            f"({format_gameweek_list(by_gw)}) hold transfers that don't account for the change "
-            f"of recorded squad, so those moves are set aside rather than measured on a "
-            f"pairing that can't be right.",
+            f"({format_gameweek_list(gw for _, gw in coverage.unreconciled)}): the transfers FPL "
+            f"lists don't account for the change of recorded squad, or none are listed for a "
+            f"gameweek whose squad changed, so those moves are set aside rather than measured "
+            f"on a pairing that can't be right.",
+        )
+    if coverage.unchecked:
+        lines.append(
+            f"{len(coverage.unchecked)} manager-gameweek(s) "
+            f"({format_gameweek_list(gw for _, gw in coverage.unchecked)}) have transfers but no "
+            f"recorded squad on one side to check them against (that gameweek, or the one "
+            f"before it, was not captured in detail), so those moves are set aside rather than "
+            f"measured unchecked.",
+        )
+    if coverage.unreconciled or coverage.unchecked:
+        lines.append(
+            "A manager with a gameweek set aside has no net: the hits are known and the gain is "
+            "not, so the two would not cover the same gameweeks.",
         )
     if coverage.unplaced_transfers:
         lines.append(
