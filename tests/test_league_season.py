@@ -502,3 +502,60 @@ class TestContestedClaimRules:
         claim = build_league_season(store, 1).contested_claims[0]
 
         assert claim.winner_manager_key == 2
+
+
+class TestReviewGaps:
+    """The two gaps from the #573 review."""
+
+    def test_a_manager_with_no_row_in_a_captured_gameweek_is_named_as_unmeasured(self):
+        """The recap records only the first standings page of a large league,
+        so a manager can be missing from one gameweek's rows altogether."""
+        store = _store()
+        for gw in (1, 3):
+            store.append_rows(gw, [_row(gw, 1, gross_points=50), _row(gw, 2, gross_points=60)])
+        store.append_rows(2, [_row(2, 1, gross_points=50)])
+
+        result = build_league_season(store, 3)
+        absent = _by_key(result, 2)
+
+        assert absent.scores.gameweeks == [1, 3]
+        assert absent.unmeasured_gameweeks == [2]
+        assert any(q.startswith("M2: no score was measured in GW2") for q in result.qualifiers)
+        assert _by_key(result, 1).unmeasured_gameweeks == []
+
+    def test_a_gameweek_that_reached_nobody_is_not_repeated_per_manager(self):
+        store = _store()
+        store.append_rows(1, [_row(1, 1, gross_points=50), _row(1, 2, gross_points=60)])
+        store.append_rows(2, [
+            _row(2, 1, capture_status="unknown"), _row(2, 2, capture_status="unknown"),
+        ])
+        store.append_rows(3, [_row(3, 1, gross_points=50), _row(3, 2, gross_points=60)])
+
+        result = build_league_season(store, 3)
+
+        assert result.gaps.unreached == [2]
+        assert all(m.unmeasured_gameweeks == [] for m in result.managers)
+
+    def test_a_starter_with_no_fixture_is_not_a_low_return_start(self):
+        store = _store()
+        # Five starters whose clubs blanked, and a bench that blanks too, so
+        # none of them could be replaced.
+        store.append_rows(1, [_row(1, 1, gross_points=12, squad=_squad(100, overrides={
+            slot: {"points": 0, "had_fixture": False} for slot in (1, 2, 5, 6, 9)
+        }))])
+
+        players = _by_key(build_league_season(store, 1), 1).players
+
+        assert players.starts == 6
+        assert players.no_fixture_starts == 5
+        assert players.low_return_starts == 0
+
+    def test_a_starter_with_a_fixture_who_blanked_still_counts(self):
+        store = _store()
+        store.append_rows(1, [_row(1, 1, gross_points=20, squad=_squad(100, overrides={
+            1: {"points": 0, "had_fixture": True},
+        }))])
+
+        players = _by_key(build_league_season(store, 1), 1).players
+
+        assert (players.starts, players.low_return_starts, players.no_fixture_starts) == (11, 1, 0)

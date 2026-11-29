@@ -155,7 +155,9 @@ class PlayersUsed:
     `unresolved` counts squad entries with no code, which cannot be told
     apart or together and so are not in `used`. `starts` and
     `low_return_starts` count starters whose points counted, over
-    `gameweeks` -- the ones with no unresolved player whose zero is false.
+    `gameweeks` -- the ones with no unresolved player whose zero is false. A
+    starter whose club had no fixture is in neither, since his zero was never
+    a chance; he is counted in `no_fixture_starts` instead.
     """
 
     gameweeks: list[int]
@@ -163,6 +165,7 @@ class PlayersUsed:
     unresolved: int
     starts: int
     low_return_starts: int
+    no_fixture_starts: int
 
 
 @dataclass(frozen=True)
@@ -360,6 +363,7 @@ class _Manager:
     points_gameweeks: list[int] = field(default_factory=list)
     starts: int = 0
     low_return_starts: int = 0
+    no_fixture_starts: int = 0
     wins: int = 0
     draws: int = 0
     losses: int = 0
@@ -388,10 +392,14 @@ def _record_squad(acc: _Manager, row: LeagueHistoryRow, gameweek: int) -> None:
 
     acc.points_gameweeks.append(gameweek)
     for player in row.squad:
-        if _started(player) and not player.auto_sub_out:
-            acc.starts += 1
-            if player.points <= LOW_RETURN_POINTS:
-                acc.low_return_starts += 1
+        if not _started(player) or player.auto_sub_out:
+            continue
+        if not player.had_fixture:
+            acc.no_fixture_starts += 1
+            continue
+        acc.starts += 1
+        if player.points <= LOW_RETURN_POINTS:
+            acc.low_return_starts += 1
 
     acc.bench[gameweek] = _bench_gain(row)
 
@@ -586,7 +594,8 @@ def _qualifiers(
         if manager.unmeasured_gameweeks:
             lines.append(
                 f"{manager.manager_name}: no score was measured in "
-                f"{format_gameweek_list(manager.unmeasured_gameweeks)}.",
+                f"{format_gameweek_list(manager.unmeasured_gameweeks)}, so nobody's all-play "
+                f"counts a pairing with them there.",
             )
     lines.append(
         "Points left on the bench are hindsight: the best valid eleven from the recorded "
@@ -619,7 +628,6 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
     unreached: list[int] = []
     coarse: list[int] = []
     claims_unrecorded: list[int] = []
-    present: dict[int, set[int]] = {}
     populated: list[int] = []
 
     observed: dict[int, set[int]] = {}
@@ -658,10 +666,6 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
             if acc.first_recorded is None:
                 acc.first_recorded = gameweek
             acc.last_recorded = gameweek
-            # A gameweek that reached nobody is stated once for the league,
-            # so it is no personal gap.
-            if not reached_nobody:
-                present.setdefault(key, set()).add(gameweek)
 
             score = _net_score(row)
             if score is not None:
@@ -689,8 +693,12 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
                     _fold_spells(row, gameweek, observed, open_spells, closed_spells, latest_player)
 
     last_populated = populated[-1] if populated else None
+    # Gameweeks a manager's absence is theirs to explain: every gameweek that
+    # recorded somebody. One that recorded nobody, or was never captured or
+    # read, is stated once for the whole league instead.
+    measurable = set(populated) - set(unreached)
     managers = [
-        _finish_manager(acc, present.get(acc.manager_key, set()), through_gameweek, last_populated)
+        _finish_manager(acc, measurable, through_gameweek, last_populated)
         for acc in accumulators.values()
     ]
     managers.sort(key=_manager_order)
@@ -753,7 +761,7 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
 
 
 def _finish_manager(
-    acc: _Manager, present: set[int], through_gameweek: int, last_populated: int | None,
+    acc: _Manager, measurable: set[int], through_gameweek: int, last_populated: int | None,
 ) -> ManagerSeason:
     scored = sorted(acc.scores)
     values = [acc.scores[gw] for gw in scored]
@@ -765,10 +773,9 @@ def _finish_manager(
     first, last = acc.first_recorded, acc.last_recorded
     end = through_gameweek if last is not None and last == last_populated else last
     span = set(range(first, end + 1)) if first is not None and end is not None else set()
-    unmeasured = sorted(span - set(scored))
-    # Gameweeks nobody was recorded in are stated once for the whole league,
-    # not repeated under every manager.
-    unmeasured = [gw for gw in unmeasured if gw in present]
+    # Their own unknown row, or a gameweek that recorded others and not them
+    # (the recap records only the first standings page of a large league).
+    unmeasured = sorted((span & measurable) - set(scored))
 
     bench_gws = sorted(acc.bench)
     bench_worst = max(bench_gws, key=lambda gw: (acc.bench[gw], -gw), default=None)
@@ -810,6 +817,7 @@ def _finish_manager(
             unresolved=acc.unresolved,
             starts=acc.starts,
             low_return_starts=acc.low_return_starts,
+            no_fixture_starts=acc.no_fixture_starts,
         ),
     )
 
@@ -877,6 +885,7 @@ def serialize_manager_season(manager: ManagerSeason) -> dict[str, object]:
             "unresolved": players.unresolved,
             "starts": players.starts,
             "low_return_starts": players.low_return_starts,
+            "no_fixture_starts": players.no_fixture_starts,
         },
     }
 

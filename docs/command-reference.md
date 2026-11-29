@@ -2018,7 +2018,8 @@ still on disk. What it measures, per manager:
   with one of each and no Bench Boost, how often the benched one outscored him, and how
   often he came on anyway.
 - **Players used** — distinct players across every recorded squad, and starters whose points
-  counted who returned one point or fewer.
+  counted who returned one point or fewer. A starter whose club had no fixture is counted
+  apart (`no_fixture_starts`), since his zero was never a chance.
 
 Draft leagues add two more:
 
@@ -2032,7 +2033,8 @@ carries the gameweeks it covers, and gameweeks never captured, unreadable, reach
 holding headline numbers only (no squad, so no bench, keeper or player measures), or holding
 no record of lost claims are named beneath the tables. An unknown-status row is no score: its
 manager is named for that gameweek rather than given the standings figure the capture
-borrowed. Managers are ordered by all-play win share, then mean score, then their key —
+borrowed, and so is a manager with no row at all in a gameweek that recorded others (the recap
+records only the first standings page of a large league). Managers are ordered by all-play win share, then mean score, then their key —
 never by the order the standings endpoint served them.
 
 **JSON:** `data.managers[]` has one entry per recorded manager, each with
@@ -2040,7 +2042,7 @@ never by the order the standings endpoint served them.
 `unmeasured_gameweeks`, and one object per measure — `scores` (`mean`, `best`, `worst`,
 `stdev`), `all_play` (`wins`, `draws`, `losses`, `win_share`), `bench` (`points`, `worst`,
 `hindsight: true`), `keeper` (`started_points`, `benched_points`, `benched_outscored`,
-`bench_keeper_came_on`) and `players` (`used`, `unresolved`, `starts`, `low_return_starts`)
+`bench_keeper_came_on`) and `players` (`used`, `unresolved`, `starts`, `low_return_starts`, `no_fixture_starts`)
 — each carrying the `gameweeks` it covers. `data.ownership[]` (`code`, `name`, `position`,
 `spells[]`) and `data.contested_claims[]` (`gameweek`, `code`, `name`, `team`, `claimants`,
 `winner_manager_key`, `winner_manager_name`, `losers[]`) are draft-only and `null` for
