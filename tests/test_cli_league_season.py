@@ -139,7 +139,7 @@ class TestJsonOutput:
         assert meta["season"] == SEASON
         assert meta["gameweek"] == 2
         assert meta["manager_count"] == 2
-        assert meta["hindsight_measures"] == ["bench"]
+        assert meta["hindsight_measures"] == ["bench", "keeper"]
         assert meta["gaps"]["uncaptured"] == []
         alice = payload["data"]["managers"][0]
         assert alice["manager_name"] == "Alice"
@@ -191,3 +191,49 @@ class TestJsonOutput:
 
         assert payload["metadata"]["gameweek"] == 1
         assert payload["data"]["managers"][0]["scores"]["gameweeks"] == [1]
+
+
+class TestReviewFollowUps:
+    def test_the_configured_format_picks_the_draft_ledger_without_the_flag(self):
+        from fpl_cli.cli._context import Format
+
+        _seed_draft()
+        with patch("fpl_cli.cli.league_season.get_format", return_value=Format.DRAFT):
+            payload = _payload(_invoke(["--format", "json"]))
+
+        assert payload["metadata"]["fpl_format"] == "draft"
+        assert payload["data"]["contested_claims"]
+
+    def test_a_gameweek_past_the_latest_recorded_is_clamped_to_it(self):
+        _seed_classic()
+
+        payload = _payload(_invoke(["-g", "99", "--format", "json"]))
+
+        assert payload["metadata"]["gameweek"] == 2
+        assert payload["metadata"]["gaps"]["uncaptured"] == []
+
+    def test_a_gameweek_below_one_is_rejected(self):
+        result = _invoke(["-g", "0"])
+
+        assert result.exit_code == 2
+
+    def test_qualifiers_go_to_stderr_and_the_tables_to_stdout(self):
+        store = _store()
+        for gw in (1, 3):
+            store.append_rows(gw, [_row(gw, 1, "Alice", gross_points=50)])
+
+        result = _invoke()
+
+        assert "GW2 was never captured" in result.stderr.replace("\n", "")
+        assert "GW2 was never captured" not in result.stdout.replace("\n", "")
+        assert "Alice" in result.stdout
+
+    def test_nothing_measured_shows_a_dash_and_null_not_zero(self):
+        _store().append_rows(1, [_row(1, 1, "Alice", gross_points=50, tier="coarse")])
+
+        payload = _payload(_invoke(["--format", "json"]))
+        alice = payload["data"]["managers"][0]
+
+        assert alice["bench"]["points"] is None
+        assert alice["players"]["used"] is None
+        assert alice["scores"]["stdev"] is None, "one gameweek is no spread"

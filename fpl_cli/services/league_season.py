@@ -47,6 +47,7 @@ Rules this module holds to:
 
 from __future__ import annotations
 
+import dataclasses
 import statistics
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -70,8 +71,10 @@ if TYPE_CHECKING:
 # appearance, nothing more.
 LOW_RETURN_POINTS = 1
 
-# Which measures are judged with hindsight, so every surface can label them.
-HINDSIGHT_MEASURES = ("bench",)
+# Which measures are judged with hindsight, so every surface can label them:
+# the bench reselects the eleven on the points it went on to score, and the
+# keeper measure asks whether the other keeper went on to score more.
+HINDSIGHT_MEASURES = ("bench", "keeper")
 
 
 # ---------------------------------------------------------------------------
@@ -87,7 +90,11 @@ class GameweekScore:
 
 @dataclass(frozen=True)
 class ScoreSpread:
-    """A manager's gameweek scores, net of hits, over the gameweeks named."""
+    """A manager's gameweek scores, net of hits, over the gameweeks named.
+
+    `stdev` is the population standard deviation (divide by n), and None
+    below two scores: one gameweek says nothing about consistency.
+    """
 
     gameweeks: list[int]
     mean: float | None
@@ -124,10 +131,14 @@ class AllPlayRecord:
 
 @dataclass(frozen=True)
 class BenchLosses:
-    """Points the best valid eleven would have added (hindsight)."""
+    """Points the best valid eleven would have added (hindsight).
+
+    `points` is None when no gameweek could be measured, never a zero that
+    reads as a manager who left nothing behind.
+    """
 
     gameweeks: list[int]
-    points: int
+    points: int | None
     worst: GameweekScore | None
 
 
@@ -135,9 +146,11 @@ class BenchLosses:
 class KeeperChoice:
     """The keeper started against the one benched, in gameweeks with one of each.
 
-    `bench_keeper_came_on` counts the gameweeks the benched keeper was
-    auto-subbed in, so his points counted anyway; they still appear under
-    `benched_points` because the choice was the other keeper.
+    Judged with hindsight, like the bench: whether the benched keeper
+    outscored him is only known afterwards. `bench_keeper_came_on` counts
+    the gameweeks the benched keeper was auto-subbed in, so his points
+    counted anyway; they still appear under `benched_points` because the
+    choice was the other keeper.
     """
 
     gameweeks: list[int]
@@ -151,17 +164,26 @@ class KeeperChoice:
 class PlayersUsed:
     """Distinct players held, and starters who returned a point or fewer.
 
-    `used` counts distinct player codes across every recorded squad;
-    `unresolved` counts squad entries with no code, which cannot be told
-    apart or together and so are not in `used`. `starts` and
-    `low_return_starts` count starters whose points counted, over
-    `gameweeks` -- the ones with no unresolved player whose zero is false. A
-    starter whose club had no fixture is in neither, since his zero was never
-    a chance; he is counted in `no_fixture_starts` instead.
+    Two coverage lists, because the two halves read different things:
+
+    - `used` counts distinct player codes across the squads in
+      `squad_gameweeks`, every recorded squad except a Free Hit's, which is
+      a one-week squad and would push everyone's count up by most of
+      fifteen; those weeks are in `free_hit_gameweeks`. `unresolved` counts
+      squad entries with no code over the same weeks -- per entry per
+      gameweek, since a player with no code cannot be told apart or
+      together. `used` is None when no squad was recorded.
+    - `starts` and `low_return_starts` count starters whose points counted,
+      over `gameweeks`: the recorded squads with no unmatched draft player,
+      whose zero would be false. A starter whose club had no fixture is in
+      neither -- his zero was never a chance -- and is counted in
+      `no_fixture_starts` instead.
     """
 
     gameweeks: list[int]
-    used: int
+    squad_gameweeks: list[int]
+    free_hit_gameweeks: list[int]
+    used: int | None
     unresolved: int
     starts: int
     low_return_starts: int
@@ -246,8 +268,10 @@ class SeasonGaps:
     # Holding at least one coarse row: headline numbers only, so the squad
     # measures could not be taken there for those managers.
     coarse: list[int] = field(default_factory=list)
-    # Draft: holding at least one reached row whose `lost_claims` is None,
-    # so contested claims there are unknown rather than absent.
+    # Draft: holding at least one row whose `lost_claims` is None -- one
+    # written before they were recorded, or one that never reached its
+    # manager -- so a contest there is unknown rather than absent. A gameweek
+    # that reached nobody is in `unreached` instead.
     claims_unrecorded: list[int] = field(default_factory=list)
 
 
@@ -358,6 +382,7 @@ class _Manager:
     keeper_outscored: int = 0
     keeper_came_on: int = 0
     squad_gameweeks: list[int] = field(default_factory=list)
+    free_hit_gameweeks: list[int] = field(default_factory=list)
     codes_used: set[int] = field(default_factory=set)
     unresolved: int = 0
     points_gameweeks: list[int] = field(default_factory=list)
@@ -378,12 +403,15 @@ class _OpenSpell:
 
 
 def _record_squad(acc: _Manager, row: LeagueHistoryRow, gameweek: int) -> None:
-    acc.squad_gameweeks.append(gameweek)
-    for player in row.squad:
-        if player.code is None:
-            acc.unresolved += 1
-        else:
-            acc.codes_used.add(player.code)
+    if row.active_chip == "freehit":
+        acc.free_hit_gameweeks.append(gameweek)
+    else:
+        acc.squad_gameweeks.append(gameweek)
+        for player in row.squad:
+            if player.code is None:
+                acc.unresolved += 1
+            else:
+                acc.codes_used.add(player.code)
 
     # A draft player the main game could not match carries a false zero, so
     # nothing that reads points can be measured from this squad.
@@ -396,10 +424,10 @@ def _record_squad(acc: _Manager, row: LeagueHistoryRow, gameweek: int) -> None:
             continue
         if not player.had_fixture:
             acc.no_fixture_starts += 1
-            continue
-        acc.starts += 1
-        if player.points <= LOW_RETURN_POINTS:
-            acc.low_return_starts += 1
+        else:
+            acc.starts += 1
+            if player.points <= LOW_RETURN_POINTS:
+                acc.low_return_starts += 1
 
     acc.bench[gameweek] = _bench_gain(row)
 
@@ -441,10 +469,13 @@ def _fold_spells(
     open_spells: dict[tuple[int, int], _OpenSpell],
     closed: dict[int, list[_OpenSpell]],
     latest: dict[int, LedgerPlayer],
-) -> None:
+) -> int:
+    """Extend or open each held player's spell; return the places with no code."""
     key = row.manager_key
+    uncoded = 0
     for player in row.squad:
         if player.code is None:
+            uncoded += 1
             continue
         latest[player.code] = player
         spell_key = (player.code, key)
@@ -458,6 +489,7 @@ def _fold_spells(
         if spell is not None:
             closed.setdefault(player.code, []).append(spell)
         open_spells[spell_key] = _OpenSpell(key, gameweek, gameweek, 1)
+    return uncoded
 
 
 def _priority_rank(priority: int | None) -> tuple[bool, int]:
@@ -550,6 +582,7 @@ def _qualifiers(
     start_gameweek: int,
     *,
     unresolved_claims: int,
+    uncoded_holdings: int,
     is_draft: bool,
 ) -> list[str]:
     lines: list[str] = []
@@ -584,6 +617,11 @@ def _qualifiers(
             f"{unresolved_claims} lost claim(s) name a player with no code and are left out of "
             f"the contested claims.",
         )
+    if uncoded_holdings:
+        lines.append(
+            f"{uncoded_holdings} recorded squad place(s) hold a player with no code and are left "
+            f"out of the ownership spells.",
+        )
     for manager in managers:
         joined = manager.first_recorded_gameweek
         if joined is not None and joined > start_gameweek:
@@ -599,7 +637,8 @@ def _qualifiers(
             )
     lines.append(
         "Points left on the bench are hindsight: the best valid eleven from the recorded "
-        "squad on the points it scored, any formation, with the armband left where it was.",
+        "squad on the points it scored, any formation, with the armband left where it was. "
+        "Whether the benched keeper outscored the one started is hindsight too.",
     )
     return lines
 
@@ -636,6 +675,7 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
     latest_player: dict[int, LedgerPlayer] = {}
     contested: list[ContestedClaim] = []
     unresolved_claims = 0
+    uncoded_holdings = 0
 
     for gameweek in range(start_gameweek, through_gameweek + 1):
         if gameweek not in captured_set:
@@ -681,8 +721,10 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
         _fold_all_play(accumulators, scores)
 
         if is_draft:
-            reached = [r for r in resolved.values() if r.capture_status is CaptureStatus.OK]
-            if any(r.lost_claims is None for r in reached):
+            # An unknown row's claims are as unknown as one written before
+            # they were recorded; a gameweek that reached nobody is already
+            # stated as such.
+            if not reached_nobody and any(r.lost_claims is None for r in resolved.values()):
                 claims_unrecorded.append(gameweek)
             names = {k: r.manager_name for k, r in resolved.items()}
             claims, uncoded = _contested_claims(gameweek, resolved, names)
@@ -690,7 +732,9 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
             unresolved_claims += uncoded
             for row in resolved.values():
                 if _has_squad(row):
-                    _fold_spells(row, gameweek, observed, open_spells, closed_spells, latest_player)
+                    uncoded_holdings += _fold_spells(
+                        row, gameweek, observed, open_spells, closed_spells, latest_player,
+                    )
 
     last_populated = populated[-1] if populated else None
     # Gameweeks a manager's absence is theirs to explain: every gameweek that
@@ -702,10 +746,26 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
         for acc in accumulators.values()
     ]
     managers.sort(key=_manager_order)
+    # Everything names a manager as they are called now, so a rename never
+    # shows one person under two names.
+    names = {m.manager_key: m.manager_name for m in managers}
+    contested = [
+        dataclasses.replace(
+            claim,
+            winner_manager_name=(
+                names.get(claim.winner_manager_key, claim.winner_manager_name)
+                if claim.winner_manager_key is not None else None
+            ),
+            losers=[
+                dataclasses.replace(loser, manager_name=names.get(loser.manager_key, loser.manager_name))
+                for loser in claim.losers
+            ],
+        )
+        for claim in contested
+    ]
 
     ownership: list[PlayerOwnership] | None = None
     if is_draft:
-        names = {m.manager_key: m.manager_name for m in managers}
         for spell_key, spell in open_spells.items():
             closed_spells.setdefault(spell_key[0], []).append(spell)
         ownership = []
@@ -738,7 +798,8 @@ def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> Lea
     if managers:
         qualifiers = _qualifiers(
             gaps, managers, start_gameweek,
-            unresolved_claims=unresolved_claims, is_draft=is_draft,
+            unresolved_claims=unresolved_claims, uncoded_holdings=uncoded_holdings,
+            is_draft=is_draft,
         )
     else:
         qualifiers = [
@@ -791,14 +852,14 @@ def _finish_manager(
             mean=round(statistics.fmean(values), 1) if values else None,
             best=GameweekScore(best, acc.scores[best]) if best is not None else None,
             worst=GameweekScore(worst, acc.scores[worst]) if worst is not None else None,
-            stdev=round(statistics.pstdev(values), 1) if values else None,
+            stdev=round(statistics.pstdev(values), 1) if len(values) > 1 else None,
         ),
         all_play=AllPlayRecord(
             gameweeks=scored, wins=acc.wins, draws=acc.draws, losses=acc.losses,
         ),
         bench=BenchLosses(
             gameweeks=bench_gws,
-            points=sum(acc.bench.values()),
+            points=sum(acc.bench.values()) if bench_gws else None,
             worst=(
                 GameweekScore(bench_worst, acc.bench[bench_worst])
                 if bench_worst is not None and acc.bench[bench_worst] > 0 else None
@@ -813,7 +874,9 @@ def _finish_manager(
         ),
         players=PlayersUsed(
             gameweeks=acc.points_gameweeks,
-            used=len(acc.codes_used),
+            squad_gameweeks=acc.squad_gameweeks,
+            free_hit_gameweeks=acc.free_hit_gameweeks,
+            used=len(acc.codes_used) if acc.squad_gameweeks else None,
             unresolved=acc.unresolved,
             starts=acc.starts,
             low_return_starts=acc.low_return_starts,
@@ -874,6 +937,7 @@ def serialize_manager_season(manager: ManagerSeason) -> dict[str, object]:
         },
         "keeper": {
             "gameweeks": keeper.gameweeks,
+            "hindsight": True,
             "started_points": keeper.started_points,
             "benched_points": keeper.benched_points,
             "benched_outscored": keeper.benched_outscored,
@@ -881,6 +945,8 @@ def serialize_manager_season(manager: ManagerSeason) -> dict[str, object]:
         },
         "players": {
             "gameweeks": players.gameweeks,
+            "squad_gameweeks": players.squad_gameweeks,
+            "free_hit_gameweeks": players.free_hit_gameweeks,
             "used": players.used,
             "unresolved": players.unresolved,
             "starts": players.starts,

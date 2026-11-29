@@ -2006,7 +2006,8 @@ Reads the ledger and nothing else, so it makes no network calls and works for an
 still on disk. What it measures, per manager:
 
 - **Score spread** — mean, best, worst and standard deviation of gameweek scores, **net of
-  transfer hits** (the figure the table moves on). A draft score has no hit to take off.
+  transfer hits** (the figure the table moves on). A draft score has no hit to take off. The
+  standard deviation is the population one (divide by n), and blank below two gameweeks.
 - **All-play record** — wins, draws and losses against every other manager, every
   gameweek. Only pairings where both managers have a measured score count, so the total is
   the pairings compared, not gameweeks times opponents.
@@ -2014,10 +2015,11 @@ still on disk. What it measures, per manager:
   any formation, minus what counted, with the armband left where it was. The same reselection
   `league-recap`'s Biggest Bench award ranks on (`fpl_cli.services.best_xi`), so the two never
   disagree. Bench Boost leaves nothing behind by construction.
-- **Keeper choice** — points from the keeper started against the one benched, in gameweeks
-  with one of each and no Bench Boost, how often the benched one outscored him, and how
-  often he came on anyway.
-- **Players used** — distinct players across every recorded squad, and starters whose points
+- **Keeper choice (hindsight)** — points from the keeper started against the one benched, in
+  gameweeks with one of each and no Bench Boost, how often the benched one outscored him, and
+  how often he came on anyway.
+- **Players used** — distinct players across every recorded squad except a Free Hit's (a
+  one-week squad, listed in `free_hit_gameweeks` instead), and starters whose points
   counted who returned one point or fewer. A starter whose club had no fixture is counted
   apart (`no_fixture_starts`), since his zero was never a chance.
 
@@ -2034,15 +2036,21 @@ holding headline numbers only (no squad, so no bench, keeper or player measures)
 no record of lost claims are named beneath the tables. An unknown-status row is no score: its
 manager is named for that gameweek rather than given the standings figure the capture
 borrowed, and so is a manager with no row at all in a gameweek that recorded others (the recap
-records only the first standings page of a large league). Managers are ordered by all-play win share, then mean score, then their key —
-never by the order the standings endpoint served them.
+records only the first standings page of a large league). A measure with nothing to measure is
+`null` in the JSON and `-` in the table, never `0`. Managers are ordered by all-play win share
+(shown as Win %), then mean score, then their key — never by the order the standings endpoint
+served them; a late joiner's share rests on fewer pairings, which the W-D-L column shows.
+`-g` runs from 1 and stops at the latest recorded gameweek. Tables go to stdout; the coverage
+line, the hindsight footnote and the qualifiers go to stderr.
 
 **JSON:** `data.managers[]` has one entry per recorded manager, each with
 `manager_key`, `manager_name`, `first_recorded_gameweek`, `last_recorded_gameweek`,
 `unmeasured_gameweeks`, and one object per measure — `scores` (`mean`, `best`, `worst`,
 `stdev`), `all_play` (`wins`, `draws`, `losses`, `win_share`), `bench` (`points`, `worst`,
-`hindsight: true`), `keeper` (`started_points`, `benched_points`, `benched_outscored`,
-`bench_keeper_came_on`) and `players` (`used`, `unresolved`, `starts`, `low_return_starts`, `no_fixture_starts`)
+`hindsight: true`), `keeper` (`hindsight: true`, `started_points`, `benched_points`, `benched_outscored`,
+`bench_keeper_came_on`) and `players` (`used`, `unresolved` (entries per gameweek, not distinct players), `starts`,
+`low_return_starts`, `no_fixture_starts`, plus `squad_gameweeks` and `free_hit_gameweeks`, the
+coverage `used` and `unresolved` are counted over)
 — each carrying the `gameweeks` it covers. `data.ownership[]` (`code`, `name`, `position`,
 `spells[]`) and `data.contested_claims[]` (`gameweek`, `code`, `name`, `team`, `claimants`,
 `winner_manager_key`, `winner_manager_name`, `losers[]`) are draft-only and `null` for

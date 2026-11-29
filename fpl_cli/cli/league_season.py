@@ -11,7 +11,14 @@ from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
 
-from fpl_cli.cli._context import Format, console, fpl_config, get_format, get_settings
+from fpl_cli.cli._context import (
+    Format,
+    console,
+    error_console,
+    fpl_config,
+    get_format,
+    get_settings,
+)
 from fpl_cli.cli._json import (
     config_failure_boundary,
     emit_failure,
@@ -30,7 +37,7 @@ _OWNERSHIP_ROWS = 10
 
 
 @click.command("league-season")
-@click.option("--gameweek", "-g", type=int,
+@click.option("--gameweek", "-g", type=click.IntRange(min=1),
               help="Measure through this gameweek (default: the latest recorded)")
 @click.option("--season", "season_override", type=str,
               help="Season to measure, e.g. 2025-26 (default: the current season)")
@@ -104,7 +111,10 @@ def league_season_command(
 
         store = LeagueHistoryStore(season, fpl_format, league_id)
         captured = store.captured_gameweeks()
-        through = gameweek if gameweek is not None else (captured[-1] if captured else 0)
+        # Never past the latest recorded gameweek: a window running beyond it
+        # would only name gameweeks that have not happened as never captured.
+        latest = captured[-1] if captured else 0
+        through = latest if gameweek is None else (min(gameweek, latest) if captured else gameweek)
 
         result = build_league_season(store, through)
 
@@ -154,13 +164,13 @@ def _render(result: LeagueSeason) -> None:
     ))
 
     if not result.has_records:
-        console.print(
+        error_console.print(
             "[yellow]No league history is recorded for this season yet.[/yellow]\n"
             "[dim]History is recorded as 'fpl league-recap' runs.[/dim]",
         )
         return
 
-    console.print(
+    error_console.print(
         f"[dim]GW{result.start_gameweek}-GW{result.through_gameweek} "
         f"- {len(result.managers)} managers, scores net of hits[/dim]\n",
     )
@@ -173,6 +183,7 @@ def _render(result: LeagueSeason) -> None:
     scores.add_column("Worst", justify="right")
     scores.add_column("SD", justify="right")
     scores.add_column("All-play W-D-L", justify="right")
+    scores.add_column("Win %", justify="right")
     for m in result.managers:
         s, a = m.scores, m.all_play
         scores.add_row(
@@ -183,6 +194,7 @@ def _render(result: LeagueSeason) -> None:
             f"{s.worst.points} (GW{s.worst.gameweek})" if s.worst else "-",
             _num(s.stdev),
             f"{a.wins}-{a.draws}-{a.losses}",
+            "-" if a.win_share is None else f"{a.win_share:.0%}",
         )
     console.print(scores)
 
@@ -190,21 +202,24 @@ def _render(result: LeagueSeason) -> None:
     squads.add_column("Manager")
     squads.add_column("Left on bench*", justify="right")
     squads.add_column("GK started/benched", justify="right")
-    squads.add_column("Benched GK better", justify="right")
+    squads.add_column("Benched GK better*", justify="right")
     squads.add_column("Players used", justify="right")
     squads.add_column("Starts <=1pt", justify="right")
     for m in result.managers:
         k, p = m.keeper, m.players
         squads.add_row(
             rich_escape(m.manager_name),
-            f"{m.bench.points} ({len(m.bench.gameweeks)} GWs)",
+            "-" if m.bench.points is None else f"{m.bench.points} ({len(m.bench.gameweeks)} GWs)",
             f"{k.started_points}/{k.benched_points}" if k.gameweeks else "-",
             f"{k.benched_outscored} of {len(k.gameweeks)}" if k.gameweeks else "-",
-            str(p.used),
+            "-" if p.used is None else str(p.used),
             f"{p.low_return_starts} of {p.starts}" if p.starts else "-",
         )
     console.print(squads)
-    console.print("[dim]* hindsight: the best valid eleven from the squad held[/dim]")
+    error_console.print(
+        "[dim]* hindsight: the best valid eleven from the squad held, armband left where it "
+        "was, and whether the benched keeper went on to outscore the one started[/dim]",
+    )
 
     if result.ownership:
         traded = [p for p in result.ownership if len(p.spells) > 1][:_OWNERSHIP_ROWS]
@@ -240,9 +255,9 @@ def _render(result: LeagueSeason) -> None:
             )
         console.print(table)
 
-    console.print()
+    error_console.print()
     for line in result.qualifiers:
-        console.print(f"[dim]{rich_escape(line)}[/dim]")
+        error_console.print(f"[dim]{rich_escape(line)}[/dim]")
 
 
 def _num(value: float | None) -> str:

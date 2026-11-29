@@ -49,6 +49,7 @@ SCANNED_MODULES = (
     "_review_summarisation.py",
     "_synthesis_retry.py",
     "_helpers.py",
+    "league_season.py",
 )
 
 # Opens a notice: a dim progress line or hint, a yellow warning, a red failure,

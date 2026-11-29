@@ -559,3 +559,151 @@ class TestReviewGaps:
         players = _by_key(build_league_season(store, 1), 1).players
 
         assert (players.starts, players.low_return_starts, players.no_fixture_starts) == (11, 1, 0)
+
+
+class TestReviewFollowUps:
+    def test_all_play_compares_net_scores(self):
+        """60 gross with a 12-point hit loses to a clean 50."""
+        store = _store()
+        store.append_rows(1, [
+            _row(1, 1, gross_points=60, transfer_cost=12),
+            _row(1, 2, gross_points=50, transfer_cost=0),
+        ])
+
+        result = build_league_season(store, 1)
+
+        assert (_by_key(result, 1).all_play.wins, _by_key(result, 1).all_play.losses) == (0, 1)
+        assert (_by_key(result, 2).all_play.wins, _by_key(result, 2).all_play.losses) == (1, 0)
+
+    def test_two_managers_sharing_a_name_stay_two(self):
+        store = _store()
+        store.append_rows(1, [
+            _row(1, 1, manager_name="Sam", gross_points=60),
+            _row(1, 2, manager_name="Sam", gross_points=50),
+        ])
+
+        result = build_league_season(store, 1)
+
+        assert sorted(m.manager_key for m in result.managers) == [1, 2]
+        assert _by_key(result, 1).all_play.wins == 1
+
+    def test_one_gameweek_has_no_standard_deviation(self):
+        store = _store()
+        store.append_rows(1, [_row(1, 1, gross_points=50)])
+
+        assert _by_key(build_league_season(store, 1), 1).scores.stdev is None
+
+    def test_a_free_hit_squad_is_left_out_of_players_used(self):
+        store = _store()
+        store.append_rows(1, [_row(1, 1, gross_points=20, squad=_squad(100))])
+        store.append_rows(2, [_row(2, 1, gross_points=20, squad=_squad(500),
+                                   active_chip="freehit")])
+        store.append_rows(3, [_row(3, 1, gross_points=20, squad=_squad(100))])
+
+        players = _by_key(build_league_season(store, 3), 1).players
+
+        assert players.used == 15
+        assert players.squad_gameweeks == [1, 3]
+        assert players.free_hit_gameweeks == [2]
+        assert players.gameweeks == [1, 2, 3], "the Free Hit week's starters still count"
+
+    def test_a_coarse_only_manager_has_no_bench_or_players_figure(self):
+        store = _store()
+        store.append_rows(1, [_row(1, 1, gross_points=50, tier="coarse")])
+
+        manager = _by_key(build_league_season(store, 1), 1)
+
+        assert manager.bench.points is None
+        assert manager.players.used is None
+
+    def test_contested_claims_use_the_current_name_after_a_rename(self):
+        store = _store("draft")
+        lost = [LedgerLostClaim(
+            player_in="Target", player_in_team="CHE", player_in_code=777,
+            player_out="X", player_out_team="ARS", player_out_code=1, priority=1,
+        )]
+        won = [LedgerTransaction(
+            player_in="Target", player_in_team="CHE", player_in_code=777,
+            player_out="P105", player_out_team="ARS", player_out_code=105,
+        )]
+        store.append_rows(1, [
+            _draft_row(1, 1, _squad(100, captain_slot=None), transactions=won, manager_name="Old"),
+            _draft_row(1, 2, _squad(200, captain_slot=None), lost_claims=lost),
+        ])
+        store.append_rows(2, [
+            _draft_row(2, 1, _squad(100, captain_slot=None), manager_name="New"),
+            _draft_row(2, 2, _squad(200, captain_slot=None)),
+        ])
+
+        claim = build_league_season(store, 2).contested_claims[0]
+
+        assert claim.winner_manager_name == "New"
+
+    def test_squad_places_with_no_code_are_named_beside_the_ownership(self):
+        store = _store("draft")
+        squad = _squad(100, captain_slot=None, overrides={3: {"code": None}})
+        store.append_rows(1, [_draft_row(1, 1, squad)])
+
+        result = build_league_season(store, 1)
+
+        assert any("hold a player with no code" in q for q in result.qualifiers)
+
+    def test_an_unknown_rows_claims_are_unknown_not_absent(self):
+        store = _store("draft")
+        store.append_rows(1, [
+            _draft_row(1, 1, _squad(100, captain_slot=None)),
+            _draft_row(1, 2, [], capture_status="unknown", lost_claims=None),
+        ])
+
+        assert build_league_season(store, 1).gaps.claims_unrecorded == [1]
+
+
+def test_contested_claims_agree_with_the_recap():
+    """The same races the recap's Most Contested reads, on random drafts.
+
+    Each player's claims share one kind, the case the two are meant to agree
+    on: where accepted moves of different kinds compete, the recap breaks the
+    tie on standings order and this on the manager key.
+    """
+    import random
+
+    from fpl_cli.cli._league_recap_types import contested_draft_claims
+
+    rng = random.Random(566)
+    races = 0
+    for trial in range(200):
+        store = LeagueHistoryStore("2026-27", "draft", 1000 + trial)
+        managers = list(range(1, rng.randint(3, 8)))
+        rows, recap = [], []
+        for key in managers:
+            lost, moves = [], []
+            for code in rng.sample(range(700, 706), rng.randint(0, 3)):
+                claim = dict(player_in=f"T{code}", player_in_team="CHE", player_in_code=code,
+                             player_out="X", player_out_team="ARS", player_out_code=1,
+                             kind="w", priority=rng.randint(1, 3))
+                if rng.random() < 0.3:
+                    moves.append(LedgerTransaction(**{k: v for k, v in claim.items()
+                                                      if k != "priority"}))
+                else:
+                    lost.append(LedgerLostClaim(**claim))
+            rows.append(_draft_row(1, key, _squad(key * 100, captain_slot=None),
+                                   transactions=moves, lost_claims=lost, league_id=1000 + trial))
+            recap.append({
+                "manager_name": f"M{key}",
+                "transactions": [m.model_dump() for m in moves],
+                "lost_claims": [c.model_dump() for c in lost],
+            })
+        store.append_rows(1, rows)
+
+        ours = {
+            (c.code, c.winner_manager_name, tuple(sorted(loser.manager_name for loser in c.losers)))
+            for c in build_league_season(store, 1).contested_claims
+        }
+        theirs = {
+            (c.get("player_code"), c["winner"], tuple(sorted(loser["manager_name"]
+                                                             for loser in c["losers"])))
+            for c in contested_draft_claims(recap)  # type: ignore[arg-type]
+        }
+        assert ours == theirs, f"trial {trial}"
+        races += len(ours)
+    assert races > 100, "the random drafts must actually produce races to compare"
