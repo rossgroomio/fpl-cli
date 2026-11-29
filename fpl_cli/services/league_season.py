@@ -68,6 +68,7 @@ from fpl_cli.models.league_history import (
 )
 from fpl_cli.services.best_xi import best_xi_selection
 from fpl_cli.services.league_history import LeagueHistoryError, LeagueHistoryStore
+from fpl_cli.services.league_history_drafts import held_draft_gameweeks
 from fpl_cli.services.league_season_swaps import (
     POINTS_SOURCE,
     LeagueSwaps,
@@ -692,6 +693,18 @@ def _swap_qualifiers(swaps: LeagueSwaps) -> list[str]:
             f"{coverage.uncoded_moves} move(s) name a player with no code and are left out of the "
             f"swap measures.",
         )
+    if swaps.redrafts:
+        lines.append(
+            f"A redraft came into force in {format_gameweek_list(swaps.redrafts)}, so every "
+            f"move's stay and squad-place trail ends the gameweek before it; a player drafted "
+            f"again is a new holding, not the earlier move's.",
+        )
+    if swaps.unplaced_drafts:
+        lines.append(
+            f"{swaps.unplaced_drafts} saved draft snapshot(s) don't record the gameweek they "
+            f"came into force, so a redraft there could not be placed and swap windows may run "
+            f"across it.",
+        )
     if swaps.moves:
         lines.append(
             "Swap value counts the incoming player's points, bench included, while he stayed "
@@ -838,9 +851,11 @@ def build_league_season(
 
     swaps: LeagueSwaps | None = None
     if is_draft and managers:
+        redrafts, unplaced_drafts = held_draft_gameweeks(store.season, store.league_id)
         swaps = build_swaps(
             swap_ledger, swap_points,
             through_gameweek=through_gameweek, start_gameweek=start_gameweek, names=names,
+            redrafts=redrafts, unplaced_drafts=unplaced_drafts,
         )
         managers = [
             dataclasses.replace(m, swaps=swaps.by_manager.get(m.manager_key)) for m in managers

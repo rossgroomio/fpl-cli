@@ -373,3 +373,42 @@ class TestTotals:
 
         assert result.swaps is None
         assert result.managers[0].swaps is None
+
+
+class TestRedraft:
+    def _snapshot(self, draft_id: int, event: int | None) -> None:
+        import json
+
+        from fpl_cli.services.league_history_drafts import draft_snapshot_path
+
+        path = draft_snapshot_path("2026-27", 1, draft_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body: dict = {"choices": []}
+        if event is not None:
+            body["league_draft"] = {"id": draft_id, "event": event}
+        path.write_text(json.dumps(body), encoding="utf-8")
+
+    def test_a_redraft_ends_every_stay_and_trail_the_gameweek_before(self):
+        league = _League()
+        league.swap(2, 1, 900, 105)
+        # The same manager drafts 900 again at the GW4 redraft and keeps him.
+        self._snapshot(1, 1)
+        self._snapshot(2, 4)
+
+        result = league.build()
+
+        move = _moves(result)[0]
+        assert move.gameweeks == [2, 3]
+        assert move.regret.gameweeks == [2, 3]
+        assert result.swaps.redrafts == [4]
+        assert any("A redraft came into force in GW4" in q for q in result.qualifiers)
+
+    def test_a_snapshot_with_no_gameweek_is_named(self):
+        league = _League()
+        league.swap(2, 1, 900, 105)
+        self._snapshot(1, None)
+
+        result = league.build(through=3)
+
+        assert result.swaps.unplaced_drafts == 1
+        assert any("could not be placed" in q for q in result.qualifiers)

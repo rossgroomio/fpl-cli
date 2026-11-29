@@ -197,6 +197,33 @@ def _load_snapshot(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     return stored, None
 
 
+def held_draft_gameweeks(season: str, league_id: int) -> tuple[list[int], int]:
+    """The gameweek each snapshotted draft came into force, and how many snapshots can't say.
+
+    Read from each snapshot's `league_draft.event`, the gameweek its squads
+    first played. A manual capture has no `league_draft` and an unreadable
+    file no content, so neither can be placed; they are counted instead. A
+    draft never snapshotted is invisible here: callers say so rather than
+    assume there was none.
+    """
+    directory = draft_snapshot_dir(season, league_id)
+    try:
+        paths = sorted(directory.glob("draft-*.json"))
+    except OSError:
+        return [], 0
+    gameweeks: set[int] = set()
+    unplaced = 0
+    for path in paths:
+        stored, _problem = _load_snapshot(path)
+        league_draft = stored.get(LEAGUE_DRAFT_KEY) if stored else None
+        event = api_id(league_draft.get("event")) if isinstance(league_draft, dict) else None
+        if event is None:
+            unplaced += 1
+        else:
+            gameweeks.add(event)
+    return sorted(gameweeks), unplaced
+
+
 def _stored_picks(path: Path, draft_id: int) -> tuple[Counter[str] | None, str | None]:
     """The picks a file holds for one draft, or what is wrong with it.
 
