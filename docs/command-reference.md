@@ -2041,16 +2041,21 @@ Draft leagues add two more:
 - **Squad-place regret** — what each dropped player has scored since, minus everything his
   squad place produced since, following the place through later moves. Positive means keeping
   him would have done better. The trail stops where the place's holder left with no recorded
-  move replacing him (a trade, or a gap in the record), at `place_lost_at`.
+  move replacing him (a trade, or a gap in the record), at `place_lost_at`. A manager's total
+  counts each squad place once, at the first move that let it go: a later move in the same
+  place (A for X, then X for Y) is measured over a stretch the first move's regret already
+  covers, and is flagged `continues_place`.
 
 The swap measures need points for players outside every squad, which the ledger does not hold.
 They come from FPL-Core-Insights' per-gameweek player files, which carry every player whether
 he played or not (a double gameweek is one row with both fixtures summed), joined on the stable
 player `code`. Only gameweeks the ledger has recorded are read, and the recap records only
 finished ones. Each gameweek is checked against the points the ledger recorded for every squad
-player: a gameweek whose file disagrees, or that has no published file yet, is left out on both
-sides of every move at once and named, never counted as zero. A move with a player missing
-from a usable gameweek's file is unmeasured (`value: null`) and left out of the totals.
+player: a gameweek whose file disagrees, that has no published file yet, or that has no
+recorded squads to check it against (`unverified`) is left out on both sides of every move at
+once and named, never counted as zero. A move with a player missing from a usable gameweek's
+file, or whose whole stay fell in gameweeks left out, is unmeasured (`value: null`) and left
+out of the totals and the hit rate.
 Trades are not in the moves feed, so they are not measured. Classic transfers are not measured
 yet.
 
@@ -2081,13 +2086,13 @@ coverage `used` and `unresolved` are counted over)
 classic, as are `data.swaps[]` — one entry per move with `manager_key`, `manager_name`,
 `gameweek`, `kind`, `player_in` and `player_out` (`code`, `name`, `team`), `passed_through`,
 `gameweeks` (counted), `skipped_gameweeks` (held but without usable points), `still_held`,
-`in_points`, `out_points`, `value` and `regret` (`gameweeks`, `released_points`,
+`continues_place`, `in_points`, `out_points`, `value` and `regret` (`gameweeks`, `released_points`,
 `place_points`, `value`, `followed_codes`, `place_lost_at`) — and each manager's `swaps`
 (`gameweeks` read, `moves`, `measured`, `total`, `wins`, `losses`, `level`, `hit_rate`,
-`best`, `worst`, `regret_measured`, `regret_total`, `worst_regret`), `null` for classic. `metadata` carries `season`, `fpl_format`, `league_id`, `gameweek` (the through
+`best`, `worst`, `regret_measured` (squad places, not moves), `regret_total`, `worst_regret`), `null` for classic. `metadata` carries `season`, `fpl_format`, `league_id`, `gameweek` (the through
 point), `start_gameweek`, `manager_count`, `score_basis`, `hindsight_measures`, `gaps`
 (`uncaptured`, `unreadable`, `unreached`, `coarse`, `claims_unrecorded`), `swap_points`
-(draft only: `source`, `reachable`, `gameweeks` usable, `unpublished`, `disagreeing[]`,
+(draft only: `source`, `reachable`, `gameweeks` usable, `unpublished`, `unverified`, `disagreeing[]`,
 `uncoded_moves`, `closed_loops`; `null` for classic) and `qualifiers` —
 the sentences printed beneath the tables. Exits 1 with the shared `{"command", "error"}`
 envelope when no league id is configured for the format, or the season label is malformed.

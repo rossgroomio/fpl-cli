@@ -299,7 +299,27 @@ class TestSwapValue:
         meta = payload["metadata"]["swap_points"]
         assert meta["reachable"] is True
         assert meta["gameweeks"] == [1, 2]
+        assert meta["unverified"] == []
         _no_points_fetch.assert_awaited_once()
+
+    def test_only_recorded_gameweeks_are_fetched_and_a_gap_is_unverified(
+        self, _no_points_fetch,
+    ):
+        store = _store("draft")
+        for gw in (1, 3):
+            store.append_rows(gw, [
+                _row(gw, 1, "Alice", fpl_format="draft", gross_points=40, squad=_squad(100),
+                     lost_claims=[]),
+            ])
+        _no_points_fetch.return_value = {gw: _recorded_points() for gw in (1, 3)}
+
+        payload = _payload(_invoke(["--draft", "--format", "json"]))
+
+        _no_points_fetch.assert_awaited_once()
+        assert list(_no_points_fetch.await_args.args[1]) == [1, 3]
+        meta = payload["metadata"]["swap_points"]
+        assert meta["unverified"] == [2]
+        assert meta["unpublished"] == []
 
     def test_unreachable_points_leave_the_measures_null_and_say_why(self):
         self._seed()
@@ -355,4 +375,4 @@ def test_an_unreachable_dataset_degrades_to_none():
         patch("fpl_cli.api.core_insights.CoreInsightsClient", _Failing),
         patch("fpl_cli.api.core_insights.make_core_insights_fetcher"),
     ):
-        assert asyncio.run(_real_fetch_swap_points(SEASON, 3)) is None
+        assert asyncio.run(_real_fetch_swap_points(SEASON, [1, 2, 3])) is None

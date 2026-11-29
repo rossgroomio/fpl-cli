@@ -189,6 +189,60 @@ class TestPoints:
         assert (summary.moves, summary.measured) == (2, 1)
         assert summary.total == 0
 
+    def test_a_stay_whose_every_gameweek_is_left_out_is_unmeasured_not_a_zero(self):
+        league = _League()
+        league.swap(2, 1, 900, 105)  # a bad move, measurable
+        league.swap(6, 1, 901, 106)  # made in the latest gameweek, which gets left out
+        league.table.update({(gw, 900): 0 for gw in range(1, 7)})
+        league.table.update({(gw, 105): 6 for gw in range(1, 7)})
+        points = _all_points(league.gameweeks, league.table, league.codes)
+        points[6][100] = 9  # the ledger recorded 1: GW6 disagrees
+
+        result = league.build(points=points, through=6)
+
+        late = next(m for m in _moves(result) if m.player_in.code == 901)
+        assert late.gameweeks == [] and late.skipped_gameweeks == [6]
+        assert (late.in_points, late.out_points, late.value) == (None, None, None)
+        assert late.regret.value is None
+        summary = _manager(result)
+        assert (summary.moves, summary.measured) == (2, 1)
+        assert (summary.wins, summary.losses, summary.level) == (0, 1, 0)
+        assert summary.hit_rate == 0.0
+        assert summary.total == -24
+        assert summary.best is not None and summary.best.player_in.code == 900
+        assert summary.worst is not None and summary.worst.player_in.code == 900
+
+    def test_a_dataset_with_no_published_gameweek_leaves_every_figure_null(self):
+        league = _League()
+        league.swap(2, 1, 900, 105)
+        league.swap(3, 1, 901, 106)
+
+        result = league.build(points={}, through=4)
+
+        assert all(m.value is None and m.regret.value is None for m in _moves(result))
+        summary = _manager(result)
+        assert (summary.moves, summary.measured) == (2, 0)
+        assert summary.total is None
+        assert summary.hit_rate is None
+        assert summary.best is None and summary.worst is None
+        assert summary.regret_total is None
+        assert result.swaps.coverage.unpublished == [1, 2, 3, 4]
+
+    def test_a_gameweek_the_ledger_never_recorded_is_unverified_and_left_out(self):
+        league = _League()
+        league.swap(2, 1, 900, 105)
+        league.skip |= {(3, 1), (3, 2)}  # nobody's GW3 was captured
+        league.table[(3, 900)] = 50  # and the dataset's GW3 has nothing to be checked against
+
+        result = league.build(through=4)
+
+        assert result.swaps.coverage.unverified == [3]
+        move = _moves(result)[0]
+        assert move.gameweeks == [2, 4]
+        assert move.skipped_gameweeks == [3]
+        assert move.in_points == 2
+        assert any(q.startswith("GW3: no recorded squads") for q in result.qualifiers)
+
     def test_unreachable_points_leave_every_figure_null(self):
         league = _League()
         league.swap(2, 1, 900, 105)
@@ -218,6 +272,45 @@ class TestRegret:
         assert regret.place_points == 3 + 0 + 7 + 1 + 1
         assert regret.value == 13
         assert regret.place_lost_at is None
+
+    def test_a_place_changed_twice_counts_once_in_the_managers_regret(self):
+        league = _League()
+        league.swap(2, 1, 900, 105)
+        league.swap(5, 1, 901, 900)
+        league.table.update({(gw, 105): 6 for gw in range(2, 7)})
+        league.table.update({(gw, 900): 2 for gw in range(2, 7)})
+        league.table.update({(5, 901): 10, (6, 901): 10})
+
+        result = league.build()
+
+        first = next(m for m in _moves(result) if m.player_out.code == 105)
+        second = next(m for m in _moves(result) if m.player_out.code == 900)
+        # 105 over GW2-6 scored 30; the place scored 2 + 2 + 2 + 10 + 10 = 26.
+        assert first.regret.value == 4
+        assert first.continues_place is False
+        # 900 over GW5-6 scored 4 against 20 from his successor, a stretch the
+        # first move's regret already includes.
+        assert second.regret.value == -16
+        assert second.continues_place is True
+        summary = _manager(result)
+        assert summary.regret_total == 4
+        assert summary.regret_measured == 1
+        assert summary.worst_regret is first
+
+    def test_separate_places_each_count_in_the_managers_regret(self):
+        league = _League()
+        league.swap(2, 1, 900, 105)
+        league.swap(3, 1, 901, 106)
+        league.table.update({(gw, 105): 5 for gw in range(2, 7)})
+        league.table.update({(gw, 106): 4 for gw in range(3, 7)})
+
+        result = league.build()
+
+        regrets = [m.regret.value for m in _moves(result)]
+        assert all(not m.continues_place for m in _moves(result))
+        summary = _manager(result)
+        assert summary.regret_measured == 2
+        assert summary.regret_total == sum(r for r in regrets if r is not None)
 
     def test_a_trade_breaks_the_trail(self):
         store = LeagueHistoryStore("2026-27", "draft", 1)

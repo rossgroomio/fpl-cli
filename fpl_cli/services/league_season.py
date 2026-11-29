@@ -675,6 +675,12 @@ def _swap_qualifiers(swaps: LeagueSwaps) -> list[str]:
             f"{format_gameweek_list(coverage.unpublished)} has no published player points yet, so "
             f"swap value and regret leave it out on both sides of every move.",
         )
+    if coverage.unverified:
+        lines.append(
+            f"{format_gameweek_list(coverage.unverified)}: no recorded squads, so there is nothing "
+            f"to check the player points against; swap value and regret leave it out on both "
+            f"sides of every move.",
+        )
     for gameweek, count in sorted(coverage.disagreeing.items()):
         lines.append(
             f"GW{gameweek}: the player points dataset disagrees with the recorded squads for "
@@ -691,7 +697,8 @@ def _swap_qualifiers(swaps: LeagueSwaps) -> list[str]:
             "Swap value counts the incoming player's points, bench included, while he stayed "
             "in the squad, against the outgoing player's over the same gameweeks; a chain of "
             "moves in one gameweek counts as the one move it amounts to. Regret follows the "
-            "squad place through later moves until it can no longer be traced.",
+            "squad place through later moves until it can no longer be traced, and the "
+            "total counts each squad place once.",
         )
     return lines
 

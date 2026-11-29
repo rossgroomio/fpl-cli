@@ -33,6 +33,8 @@ from fpl_cli.cli._json import (
 from fpl_cli.season import is_season_label, season_label
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from fpl_cli.services.league_season import LeagueSeason
 
 logger = logging.getLogger(__name__)
@@ -125,8 +127,12 @@ def league_season_command(
         latest = captured[-1] if captured else 0
         through = latest if gameweek is None else (min(gameweek, latest) if captured else gameweek)
 
+        # Only the gameweeks the ledger recorded: a gameweek it never captured
+        # has no recorded squad to check a points file against.
+        swap_gameweeks = [gw for gw in captured if gw <= through]
         swap_points = (
-            asyncio.run(_fetch_swap_points(season, through)) if is_draft and captured else None
+            asyncio.run(_fetch_swap_points(season, swap_gameweeks))
+            if is_draft and swap_gameweeks else None
         )
         result = build_league_season(store, through, swap_points=swap_points)
 
@@ -175,18 +181,20 @@ def league_season_command(
         _render(result)
 
 
-async def _fetch_swap_points(season: str, through: int) -> dict[int, dict[int, int]] | None:
-    """Every player's points for GW1 to `through`, or None when the dataset can't be reached.
+async def _fetch_swap_points(
+    season: str, gameweeks: Iterable[int],
+) -> dict[int, dict[int, int]] | None:
+    """Every player's points for the given gameweeks, or None when the dataset can't be reached.
 
-    Only gameweeks the ledger has reached are asked for, and the recap records
-    only finished gameweeks, so nothing in progress is read. Degrades to None
-    rather than failing the command: the other measures need no network.
+    The caller passes only gameweeks the ledger has recorded, and the recap
+    records only finished gameweeks, so nothing in progress is read. Degrades
+    to None rather than failing the command: the other measures need no network.
     """
     from fpl_cli.api.core_insights import CoreInsightsClient, make_core_insights_fetcher
 
     try:
         async with CoreInsightsClient(make_core_insights_fetcher(), seasons=(season,)) as client:
-            return await client.get_gameweek_points(range(1, through + 1))
+            return await client.get_gameweek_points(gameweeks)
     except httpx.HTTPError as exc:
         logger.warning("Could not fetch player points for swap value: %s", exc)
         return None
@@ -203,6 +211,7 @@ def _swap_points_metadata(result: LeagueSeason) -> dict[str, object] | None:
         "reachable": not coverage.unreachable,
         "gameweeks": coverage.usable,
         "unpublished": coverage.unpublished,
+        "unverified": coverage.unverified,
         "disagreeing": [
             {"gameweek": gw, "players": count} for gw, count in sorted(coverage.disagreeing.items())
         ],
@@ -356,6 +365,6 @@ def _render_swaps(result: LeagueSeason) -> None:
     error_console.print(
         "[dim]Net: the incoming player's points while he stayed, minus the outgoing player's "
         "over the same gameweeks. * Regret: what the players let go have scored since, minus "
-        "what their squad places produced; positive means keeping them would have done "
-        "better.[/dim]",
+        "what their squad places produced, counted once per squad place; positive means "
+        "keeping them would have done better.[/dim]",
     )

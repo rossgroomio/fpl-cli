@@ -81,7 +81,11 @@ class SwapMove:
     inside his stay counts -- nothing says he left -- but one at the end of
     it does not. `still_held` says he was in the squad at the end of the
     window. `value` is None when either player has no points row in a
-    gameweek that was otherwise usable.
+    gameweek that was otherwise usable, and when no gameweek of the stay had
+    usable points at all: nothing was measured, which is not a measured zero.
+    `continues_place` is True when the player let go was himself brought in
+    by an earlier move in the same squad place, whose regret already covers
+    this one's stretch.
     """
 
     manager_key: int
@@ -98,6 +102,7 @@ class SwapMove:
     out_points: int | None
     value: int | None
     regret: PlaceRegret
+    continues_place: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,7 +113,11 @@ class ManagerSwaps:
     measured row for this manager. `hit_rate` is the share of measured moves
     whose value was positive; a level move counts against it. Best and worst
     are ranked on value, then the earlier gameweek, then the code, so a tie
-    always lands the same way.
+    always lands the same way. `regret_total` adds one regret per squad
+    place, the first move that let it go: a later move in the same place
+    (A for X, then X for Y) is measured over a stretch the first move's regret
+    already covers, so summing both would count the same points twice.
+    `regret_measured` is the number of places in that total.
     """
 
     gameweeks: list[int]
@@ -132,6 +141,9 @@ class SwapCoverage:
 
     usable: list[int] = field(default_factory=list)
     unpublished: list[int] = field(default_factory=list)
+    # Gameweeks with no recorded squad points, so a file for them has nothing
+    # to be checked against and cannot be trusted.
+    unverified: list[int] = field(default_factory=list)
     # gameweek -> how many recorded squad players' points disagreed.
     disagreeing: dict[int, int] = field(default_factory=dict)
     # The points could not be fetched at all.
@@ -263,7 +275,9 @@ def check_points(
     player the ledger recorded that gameweek has the same points in it. One
     disagreement is enough to leave the gameweek out: the file may be a
     snapshot taken before the gameweek's bonus was settled, and then every
-    figure in it is suspect, held or not.
+    figure in it is suspect, held or not. A gameweek with no recorded squad
+    points has nothing to be checked against, so it is left out too, as
+    unverified rather than assumed to agree.
     """
     wanted = sorted(set(gameweeks))
     if points is None:
@@ -273,20 +287,24 @@ def check_points(
         )
     usable: list[int] = []
     unpublished: list[int] = []
+    unverified: list[int] = []
     disagreeing: dict[int, int] = {}
     for gw in wanted:
+        recorded = ledger.ledger_points.get(gw)
+        if not recorded:
+            unverified.append(gw)
+            continue
         published = points.get(gw)
         if not published:
             unpublished.append(gw)
             continue
-        recorded = ledger.ledger_points.get(gw, {})
         wrong = sum(1 for code, pts in recorded.items() if published.get(code, pts) != pts)
         if wrong:
             disagreeing[gw] = wrong
         else:
             usable.append(gw)
     return SwapCoverage(
-        usable=usable, unpublished=unpublished, disagreeing=disagreeing,
+        usable=usable, unpublished=unpublished, unverified=unverified, disagreeing=disagreeing,
         uncoded_moves=ledger.uncoded_moves, closed_loops=ledger.closed_loops,
     )
 
@@ -320,16 +338,18 @@ def _place_holders(
     first: int,
     start: int,
     end: int,
-) -> tuple[list[tuple[int, int]], int | None]:
+) -> tuple[list[tuple[int, int]], int | None, set[tuple[int, int]]]:
     """Who held a squad place each gameweek from `start`, following later moves.
 
-    Returns `(gameweek, code)` pairs and the gameweek the place was lost, if it
-    was. A holder missing from a recorded squad hands the place to whoever
-    the manager's move that gameweek brought in for him; with no such move the
-    place cannot be followed further.
+    Returns `(gameweek, code)` pairs, the gameweek the place was lost, if it
+    was, and the `(gameweek, code let go)` of every later move the trail
+    passed through. A holder missing from a recorded squad hands the place to
+    whoever the manager's move that gameweek brought in for him; with no such
+    move the place cannot be followed further.
     """
     holder = first
     held: list[tuple[int, int]] = []
+    handed_on: set[tuple[int, int]] = set()
     pending: list[int] = []
     for gw in range(start, end + 1):
         squad = squads.get(gw)
@@ -341,14 +361,15 @@ def _place_holders(
             if successor is None or successor not in squad:
                 # When he left inside the unrecorded gameweeks is unknown, so
                 # none of them is credited to the place.
-                return held, gw
+                return held, gw, handed_on
             held.extend((g, holder) for g in pending)
+            handed_on.add((gw, holder))
             holder = successor
         else:
             held.extend((g, holder) for g in pending)
         pending.clear()
         held.append((gw, holder))
-    return held, None
+    return held, None, handed_on
 
 
 def _sum(
@@ -382,26 +403,39 @@ def build_swaps(
             (move.gameweek, move.player_out.code)
         ] = move.player_in.code
 
+    ordered = sorted(ledger.moves, key=lambda m: (m.manager_key, m.gameweek, m.player_in.code))
+    trails = {
+        id(move): _place_holders(
+            ledger.squads.get(move.manager_key, {}), replaced_by.get(move.manager_key, {}),
+            move.player_in.code, move.gameweek, through_gameweek,
+        )
+        for move in ordered
+    }
+    # Each later move a place's trail passed through, per manager: a move in
+    # this set carries on a place an earlier move had already let go of.
+    handed_on: dict[int, set[tuple[int, int]]] = {}
+    for move in ordered:
+        handed_on.setdefault(move.manager_key, set()).update(trails[id(move)][2])
+
     measured_moves: list[SwapMove] = []
-    for move in sorted(ledger.moves, key=lambda m: (m.manager_key, m.gameweek, m.player_in.code)):
+    for move in ordered:
         squads = ledger.squads.get(move.manager_key, {})
         held, still_held = _held_window(squads, move.player_in.code, move.gameweek, through_gameweek)
         counted = [gw for gw in held if gw in usable]
         skipped = [gw for gw in held if gw not in usable]
         in_points = out_points = value = None
-        if not coverage.unreachable:
+        # No counted gameweek means nothing was measured: a stay whose every
+        # gameweek was left out is unknown, not a measured zero.
+        if not coverage.unreachable and counted:
             in_points = _sum(pts, ((gw, move.player_in.code) for gw in counted))
             out_points = _sum(pts, ((gw, move.player_out.code) for gw in counted))
             if in_points is not None and out_points is not None:
                 value = in_points - out_points
 
-        holders, lost_at = _place_holders(
-            squads, replaced_by.get(move.manager_key, {}), move.player_in.code,
-            move.gameweek, through_gameweek,
-        )
+        holders, lost_at, _ = trails[id(move)]
         place = [(gw, code) for gw, code in holders if gw in usable]
         released = place_points = regret = None
-        if not coverage.unreachable:
+        if not coverage.unreachable and place:
             released = _sum(pts, ((gw, move.player_out.code) for gw, _ in place))
             place_points = _sum(pts, place)
             if released is not None and place_points is not None:
@@ -433,6 +467,8 @@ def build_swaps(
                 followed=followed,
                 place_lost_at=lost_at,
             ),
+            continues_place=(move.gameweek, move.player_out.code)
+            in handed_on.get(move.manager_key, set()),
         ))
 
     by_manager = {
@@ -458,7 +494,10 @@ def _summarise(
     wins = sum(1 for v in values if v > 0)
     losses = sum(1 for v in values if v < 0)
     regretted = [m for m in moves if m.regret.value is not None]
-    regret_values = [m.regret.value for m in regretted if m.regret.value is not None]
+    # One regret per squad place: a move that continues a place is covered by
+    # the regret of the move that started it.
+    places = [m for m in regretted if not m.continues_place]
+    regret_values = [m.regret.value for m in places if m.regret.value is not None]
     return ManagerSwaps(
         gameweeks=gameweeks,
         moves=len(moves),
@@ -471,8 +510,8 @@ def _summarise(
         best=max(valued, key=lambda m: _rank(m, cast("int", m.value)), default=None),
         worst=min(valued, key=lambda m: (cast("int", m.value), m.gameweek, m.player_in.code),
                   default=None),
-        regret_measured=len(regretted),
-        regret_total=None if unreachable or (moves and not regretted) else sum(regret_values),
+        regret_measured=len(places),
+        regret_total=None if unreachable or (moves and not places) else sum(regret_values),
         worst_regret=max(
             (m for m in regretted if cast("int", m.regret.value) > 0),
             key=lambda m: _rank(m, cast("int", m.regret.value)),
@@ -534,6 +573,7 @@ def serialize_swap_move(move: SwapMove) -> dict[str, object]:
         "gameweeks": move.gameweeks,
         "skipped_gameweeks": move.skipped_gameweeks,
         "still_held": move.still_held,
+        "continues_place": move.continues_place,
         "in_points": move.in_points,
         "out_points": move.out_points,
         "value": move.value,
