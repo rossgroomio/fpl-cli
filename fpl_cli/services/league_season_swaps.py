@@ -26,6 +26,7 @@ and named the same way. Nothing is scored as zero for want of a figure.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
@@ -34,6 +35,7 @@ from fpl_cli.models.league_history import CaptureStatus, LeagueHistoryRow
 
 if TYPE_CHECKING:
     from fpl_cli.cli._league_recap_types import RecapDraftTransaction, RecapManagerPlayer
+    from fpl_cli.services.league_season_classic_moves import ClassicTransferRead
 
 POINTS_SOURCE = "FPL-Core-Insights per-gameweek player stats"
 
@@ -104,6 +106,13 @@ class SwapMove:
     value: int | None
     regret: PlaceRegret
     continues_place: bool = False
+    # Classic only. Whether FPL's record settles which player replaced which
+    # (always True for draft, whose feed pairs every move), how many moves
+    # shared the position that gameweek, and the hit the manager took that
+    # gameweek, carried by each of its moves and netted once per manager.
+    firm: bool = True
+    group_size: int = 1
+    week_hit: int | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +143,10 @@ class ManagerSwaps:
     regret_measured: int
     regret_total: int | None
     worst_regret: SwapMove | None
+    # Classic only: every hit taken in the gameweeks read, and the total net
+    # of them. None for draft, which has no hits.
+    hits: int | None = None
+    net_total: int | None = None
 
 
 @dataclass(frozen=True)
@@ -151,6 +164,15 @@ class SwapCoverage:
     unreachable: bool = False
     uncoded_moves: int = 0
     closed_loops: int = 0
+    # Classic: (manager_key, gameweek) whose collapsed transfers did not
+    # account for the change of recorded squad, so their moves were set aside.
+    unreconciled: list[tuple[int, int]] = field(default_factory=list)
+    # Classic: managers whose transfer history could not be fetched.
+    transfers_missing: list[int] = field(default_factory=list)
+    # Classic: why no transfer history was read at all, or None.
+    transfers_unavailable: str | None = None
+    # Classic: transfer rows naming a player the season's list doesn't hold.
+    unplaced_transfers: int = 0
 
 
 @dataclass(frozen=True)
@@ -181,6 +203,8 @@ class _Move:
     player_in: SwapPlayer
     player_out: SwapPlayer
     passed_through: tuple[str, ...]
+    firm: bool = True
+    group_size: int = 1
 
 
 @dataclass
@@ -200,16 +224,30 @@ class SwapLedger:
     move_gameweeks: dict[int, list[int]] = field(default_factory=dict)
     uncoded_moves: int = 0
     closed_loops: int = 0
+    # Classic only: each gameweek's hit, the Free Hit gameweeks (a one-week
+    # squad, so neither a holding nor a move), and what the classic reader
+    # set aside.
+    hits: dict[int, dict[int, int]] = field(default_factory=dict)
+    free_hits: dict[int, set[int]] = field(default_factory=dict)
+    unreconciled: list[tuple[int, int]] = field(default_factory=list)
+    transfers_missing: list[int] = field(default_factory=list)
+    transfers_unavailable: str | None = None
+    unplaced_transfers: int = 0
 
     def record_gameweek(self, gameweek: int, resolved: Mapping[int, LeagueHistoryRow]) -> None:
         for key, row in sorted(resolved.items()):
             if row.capture_status is not CaptureStatus.OK:
                 continue
             self.move_gameweeks.setdefault(key, []).append(gameweek)
+            if row.transfer_cost is not None:
+                self.hits.setdefault(key, {})[gameweek] = row.transfer_cost
+            if row.active_chip == "freehit":
+                self.free_hits.setdefault(key, set()).add(gameweek)
             if row.squad:
-                self.squads.setdefault(key, {})[gameweek] = frozenset(
-                    p.code for p in row.squad if p.code is not None
-                )
+                if row.active_chip != "freehit":
+                    self.squads.setdefault(key, {})[gameweek] = frozenset(
+                        p.code for p in row.squad if p.code is not None
+                    )
                 recorded = self.ledger_points.setdefault(gameweek, {})
                 for p in row.squad:
                     if p.code is not None and not p.unmatched:
@@ -266,6 +304,46 @@ class SwapLedger:
                 player_out=SwapPlayer(out_code, effective["player_out"], effective["player_out_team"]),
                 passed_through=tuple(through),
             ))
+
+
+    def add_classic_moves(
+        self,
+        key: int,
+        read: ClassicTransferRead,
+        *,
+        start_gameweek: int,
+        through_gameweek: int,
+    ) -> None:
+        """Collapse one classic manager's transfer history into moves.
+
+        Only gameweeks inside the span are read, and never a Free Hit's. Each
+        gameweek is reconciled against the change between the squad held
+        before it and the one recorded in it; a gameweek that does not
+        reconcile is set aside whole and named.
+        """
+        from fpl_cli.services.league_season_classic_moves import collapse_gameweek, reconciles
+
+        self.unplaced_transfers += read.unplaced
+        squads = self.squads.get(key, {})
+        for gameweek in sorted(read.by_gameweek):
+            if not start_gameweek <= gameweek <= through_gameweek:
+                continue
+            if gameweek in self.free_hits.get(key, set()):
+                continue
+            moves, closed = collapse_gameweek(read.by_gameweek[gameweek])
+            self.closed_loops += closed
+            before = next(
+                (squads[g] for g in range(gameweek - 1, 0, -1) if g in squads), None,
+            )
+            if reconciles(moves, before, squads.get(gameweek)) is False:
+                self.unreconciled.append((key, gameweek))
+                continue
+            for m in moves:
+                self.moves.append(_Move(
+                    manager_key=key, gameweek=gameweek, kind="transfer",
+                    player_in=m.player_in, player_out=m.player_out,
+                    passed_through=m.passed_through, firm=m.firm, group_size=m.group_size,
+                ))
 
 
 # ---------------------------------------------------------------------------
@@ -417,7 +495,13 @@ def build_swaps(
         later = [r for r in redrafts if r > gameweek]
         return min(through_gameweek, min(later) - 1) if later else through_gameweek
 
-    coverage = check_points(ledger, points, gameweeks)
+    coverage = dataclasses.replace(
+        check_points(ledger, points, gameweeks),
+        unreconciled=sorted(ledger.unreconciled),
+        transfers_missing=sorted(ledger.transfers_missing),
+        transfers_unavailable=ledger.transfers_unavailable,
+        unplaced_transfers=ledger.unplaced_transfers,
+    )
     usable = set(coverage.usable)
     pts: Mapping[int, Mapping[int, int]] = points or {}
 
@@ -449,8 +533,11 @@ def build_swaps(
         # A stay cut short by a redraft ended there, whoever the redraft
         # handed him to: he is not still held on the waiver move's account.
         still_held = still_held and end == through_gameweek
-        counted = [gw for gw in held if gw in usable]
-        skipped = [gw for gw in held if gw not in usable]
+        # A Free Hit gameweek's squad was not the one held, so neither side
+        # of a move is measured there.
+        free_hits = ledger.free_hits.get(move.manager_key, set())
+        counted = [gw for gw in held if gw in usable and gw not in free_hits]
+        skipped = [gw for gw in held if gw not in usable or gw in free_hits]
         in_points = out_points = value = None
         # No counted gameweek means nothing was measured: a stay whose every
         # gameweek was left out is unknown, not a measured zero.
@@ -461,7 +548,7 @@ def build_swaps(
                 value = in_points - out_points
 
         holders, lost_at, _ = trails[id(move)]
-        place = [(gw, code) for gw, code in holders if gw in usable]
+        place = [(gw, code) for gw, code in holders if gw in usable and gw not in free_hits]
         released = place_points = regret = None
         if not coverage.unreachable and place:
             released = _sum(pts, ((gw, move.player_out.code) for gw, _ in place))
@@ -497,13 +584,26 @@ def build_swaps(
             ),
             continues_place=(move.gameweek, move.player_out.code)
             in handed_on.get(move.manager_key, set()),
+            firm=move.firm,
+            group_size=move.group_size,
+            week_hit=(
+                ledger.hits.get(move.manager_key, {}).get(move.gameweek)
+                if ledger.hits.get(move.manager_key) is not None else None
+            ),
         ))
 
     by_manager = {
         key: _summarise(
             sorted(ledger.move_gameweeks.get(key, [])),
             [m for m in measured_moves if m.manager_key == key],
-            unreachable=coverage.unreachable,
+            unreachable=(
+                coverage.unreachable
+                or coverage.transfers_unavailable is not None
+                or key in coverage.transfers_missing
+            ),
+            hits=(
+                sum(ledger.hits[key].values()) if key in ledger.hits else None
+            ),
         )
         for key in names
     }
@@ -520,9 +620,12 @@ def _rank(move: SwapMove, value: int) -> tuple[int, int, int]:
 
 
 def _summarise(
-    gameweeks: list[int], moves: Sequence[SwapMove], *, unreachable: bool,
+    gameweeks: list[int], moves: Sequence[SwapMove], *, unreachable: bool, hits: int | None = None,
 ) -> ManagerSwaps:
     valued = [m for m in moves if m.value is not None]
+    # Best and worst rest on firm pairings only: an unfirm move's value is
+    # partly the order FPL happened to list a group in.
+    ranked = [m for m in valued if m.firm]
     values = [m.value for m in valued if m.value is not None]
     wins = sum(1 for v in values if v > 0)
     losses = sum(1 for v in values if v < 0)
@@ -531,17 +634,18 @@ def _summarise(
     # the regret of the move that started it.
     places = [m for m in regretted if not m.continues_place]
     regret_values = [m.regret.value for m in places if m.regret.value is not None]
+    total = None if unreachable or (moves and not valued) else sum(values)
     return ManagerSwaps(
         gameweeks=gameweeks,
         moves=len(moves),
         measured=len(valued),
-        total=None if unreachable or (moves and not valued) else sum(values),
+        total=total,
         wins=wins,
         losses=losses,
         level=len(values) - wins - losses,
         hit_rate=round(wins / len(values), 3) if values else None,
-        best=max(valued, key=lambda m: _rank(m, cast("int", m.value)), default=None),
-        worst=min(valued, key=lambda m: (cast("int", m.value), m.gameweek, m.player_in.code),
+        best=max(ranked, key=lambda m: _rank(m, cast("int", m.value)), default=None),
+        worst=min(ranked, key=lambda m: (cast("int", m.value), m.gameweek, m.player_in.code),
                   default=None),
         regret_measured=len(places),
         regret_total=None if unreachable or (moves and not places) else sum(regret_values),
@@ -550,6 +654,8 @@ def _summarise(
             key=lambda m: _rank(m, cast("int", m.regret.value)),
             default=None,
         ),
+        hits=hits,
+        net_total=None if hits is None or total is None else total - hits,
     )
 
 
@@ -590,6 +696,8 @@ def serialize_manager_swaps(swaps: ManagerSwaps) -> dict[str, object]:
         "worst_regret": _move_ref(
             swaps.worst_regret, swaps.worst_regret.regret.value if swaps.worst_regret else None,
         ),
+        "hits": swaps.hits,
+        "net_total": swaps.net_total,
     }
 
 
@@ -607,6 +715,9 @@ def serialize_swap_move(move: SwapMove) -> dict[str, object]:
         "skipped_gameweeks": move.skipped_gameweeks,
         "still_held": move.still_held,
         "continues_place": move.continues_place,
+        "firm": move.firm,
+        "group_size": move.group_size,
+        "week_hit": move.week_hit,
         "in_points": move.in_points,
         "out_points": move.out_points,
         "value": move.value,

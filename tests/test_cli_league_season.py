@@ -44,6 +44,15 @@ def _no_points_fetch():
         yield fetch
 
 
+@pytest.fixture(autouse=True)
+def _no_transfers_fetch():
+    """Classic swap measures fetch FPL's transfer history; no test reaches the network."""
+    with patch(
+        "fpl_cli.cli.league_season._fetch_classic_transfers", new=AsyncMock(return_value=None),
+    ) as fetch:
+        yield fetch
+
+
 def _store(fpl_format: str = "classic") -> LeagueHistoryStore:
     return LeagueHistoryStore(SEASON, fpl_format, LEAGUE_ID)  # type: ignore[arg-type]
 
@@ -342,15 +351,81 @@ class TestSwapValue:
         assert "Target" in output
         assert "(+0)" in output
 
-    def test_classic_fetches_nothing_and_carries_no_swaps(self, _no_points_fetch):
-        _seed_classic()
+
+
+class TestClassicSwapValue:
+    def _seed(self) -> None:
+        # Alice sells P105 (a MID) for Target before GW2 and takes a 4-point hit.
+        store = _store()
+        gw2 = [p for p in _squad(100) if p.code != 105]
+        gw2.append(LedgerPlayer(name="Target", team="CHE", position="MID", code=777, points=2,
+                                contributed=True))
+        store.append_rows(1, [_row(1, 1, "Alice", gross_points=40, transfer_cost=0,
+                                   squad=_squad(100))])
+        store.append_rows(2, [_row(2, 1, "Alice", gross_points=40, transfer_cost=4, squad=gw2)])
+
+    def _transfers(self):
+        from fpl_cli.services.league_season_classic_moves import (
+            ClassicPlayer,
+            read_classic_transfers,
+        )
+
+        lookup = {
+            5: ClassicPlayer(code=105, name="P105", team="ARS", position="MID"),
+            77: ClassicPlayer(code=777, name="Target", team="CHE", position="MID"),
+        }
+        rows = [{"element_in": 77, "element_out": 5, "event": 2,
+                 "time": "2026-08-20T10:00:00.123Z"}]
+        return {1: read_classic_transfers(rows, lookup)}
+
+    def test_a_transfer_is_measured_and_the_hit_netted(self, _no_points_fetch, _no_transfers_fetch):
+        self._seed()
+        points = {gw: _recorded_points(777) for gw in (1, 2)}
+        points[2][105] = 7
+        _no_points_fetch.return_value = points
+        _no_transfers_fetch.return_value = self._transfers()
 
         payload = _payload(_invoke(["--format", "json"]))
 
-        assert payload["data"]["swaps"] is None
-        assert payload["metadata"]["swap_points"] is None
-        assert payload["data"]["managers"][0]["swaps"] is None
-        _no_points_fetch.assert_not_awaited()
+        move = payload["data"]["swaps"][0]
+        assert move["kind"] == "transfer"
+        assert move["value"] == -5
+        assert move["firm"] is True
+        assert move["week_hit"] == 4
+        alice = payload["data"]["managers"][0]["swaps"]
+        assert (alice["total"], alice["hits"], alice["net_total"]) == (-5, 4, -9)
+        _no_transfers_fetch.assert_awaited_once_with({1: 1})
+
+    def test_an_earlier_season_says_why_classic_swaps_cannot_be_taken(self, _no_transfers_fetch):
+        store = LeagueHistoryStore("2025-26", "classic", LEAGUE_ID)
+        store.append_rows(1, [make_history_row(
+            season="2025-26", league_id=LEAGUE_ID, gameweek=1, manager_key=1,
+            manager_name="Alice", gross_points=40, squad=_squad(100),
+        )])
+
+        payload = _payload(_invoke(["--season", "2025-26", "--format", "json"]))
+
+        assert any("only for the season in progress" in q for q in payload["metadata"]["qualifiers"])
+        _no_transfers_fetch.assert_not_awaited()
+
+    def test_unreachable_transfers_are_named(self):
+        self._seed()
+
+        payload = _payload(_invoke(["--format", "json"]))
+
+        assert payload["data"]["swaps"] == []
+        assert any("transfer history could not be fetched" in q
+                   for q in payload["metadata"]["qualifiers"])
+
+    def test_the_table_shows_hits_and_net(self, _no_points_fetch, _no_transfers_fetch):
+        self._seed()
+        _no_points_fetch.return_value = {gw: _recorded_points(777) for gw in (1, 2)}
+        _no_transfers_fetch.return_value = self._transfers()
+
+        output = _invoke().output.replace("\n", "")
+
+        assert "Transfers" in output
+        assert "Hits" in output
 
 
 def test_an_unreachable_dataset_degrades_to_none():

@@ -1,6 +1,7 @@
 """Season-to-date league measures read back from the league-history ledger."""
-# Pattern: direct-api (reads the local ledger; a draft league also fetches every
-# player's gameweek points from the FPL-Core-Insights dataset for swap value)
+# Pattern: direct-api (reads the local ledger; for swap value it also fetches every
+# player's gameweek points from FPL-Core-Insights, and a classic league each
+# manager's transfer history from FPL)
 
 from __future__ import annotations
 
@@ -34,9 +35,10 @@ from fpl_cli.cli._json import (
 from fpl_cli.season import is_season_label, season_label
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from fpl_cli.services.league_season import LeagueSeason
+    from fpl_cli.services.league_season_classic_moves import ClassicTransferRead
 
 logger = logging.getLogger(__name__)
 
@@ -66,14 +68,15 @@ def league_season_command(
 
     Score spread, an all-play record (every manager against every other,
     every gameweek), points left on the bench, keeper choice, players used
-    and starters who returned a point or fewer. Draft leagues also get who
-    held each player, which waiver claims were contested, and what each
-    waiver or free-agent move gained or cost.
+    and starters who returned a point or fewer, and what each transfer or
+    waiver move gained or cost. Draft leagues also get who held each player
+    and which waiver claims were contested.
 
-    Reads what `league-recap` has recorded each gameweek. Classic needs no
-    network; draft fetches every player's gameweek points for the move
-    measures, and leaves those out if it cannot. Gameweeks that could not be
-    measured are named beneath the tables, never counted as zero.
+    Reads what `league-recap` has recorded each gameweek. The move measures
+    also fetch every player's gameweek points (and, for classic, each
+    manager's transfer history) and are left out if that fails. Gameweeks
+    that could not be measured are named beneath the tables, never counted
+    as zero.
     """
     from fpl_cli.services.league_history import LeagueHistoryStore, most_recent_captured_season
     from fpl_cli.services.league_season import (
@@ -83,6 +86,7 @@ def league_season_command(
         serialize_manager_season,
         serialize_ownership,
     )
+    from fpl_cli.services.league_season_classic_moves import classic_entry_ids
     from fpl_cli.services.league_season_swaps import serialize_swap_move
 
     settings = get_settings(ctx)
@@ -132,10 +136,28 @@ def league_season_command(
         # has no recorded squad to check a points file against.
         swap_gameweeks = [gw for gw in captured if gw <= through]
         swap_points = (
-            asyncio.run(_fetch_swap_points(season, swap_gameweeks))
-            if is_draft and swap_gameweeks else None
+            asyncio.run(_fetch_swap_points(season, swap_gameweeks)) if swap_gameweeks else None
         )
-        result = build_league_season(store, through, swap_points=swap_points)
+        classic_transfers = None
+        transfers_unavailable = None
+        if not is_draft and swap_gameweeks:
+            if season != season_label():
+                transfers_unavailable = (
+                    f"FPL serves transfer history only for the season in progress, so {season}'s "
+                    f"classic swap measures can't be taken."
+                )
+            else:
+                entries = classic_entry_ids(store, through)
+                classic_transfers = asyncio.run(_fetch_classic_transfers(entries))
+                if classic_transfers is None:
+                    transfers_unavailable = (
+                        "FPL's transfer history could not be fetched, so the classic swap "
+                        "measures are left out rather than scored as zero."
+                    )
+        result = build_league_season(
+            store, through, swap_points=swap_points,
+            classic_transfers=classic_transfers, transfers_unavailable=transfers_unavailable,
+        )
 
         if output_format == "json":
             gaps = result.gaps
@@ -204,6 +226,56 @@ async def _fetch_swap_points(
         return None
 
 
+# Transfer histories read at once.
+_TRANSFERS_CONCURRENCY = 5
+
+
+async def _fetch_classic_transfers(
+    entries: Mapping[int, int],
+) -> dict[int, ClassicTransferRead] | None:
+    """Each classic manager's transfer history, keyed by manager key.
+
+    None when the season's player list can't be had, since no transfer can be
+    read without it. A manager whose own history fails is left out of the
+    result, which the measures name, rather than failing the league.
+    """
+    from fpl_cli.api.fpl import FPLClient
+    from fpl_cli.models.player import usable_code
+    from fpl_cli.services.league_season_classic_moves import (
+        ClassicPlayer,
+        read_classic_transfers,
+    )
+
+    try:
+        async with FPLClient() as client:
+            players = await client.get_players()
+            teams = {t.id: t.short_name for t in await client.get_teams()}
+            lookup: dict[int, ClassicPlayer] = {}
+            for p in players:
+                code = usable_code(p.code)
+                if code is not None:
+                    lookup[p.id] = ClassicPlayer(
+                        code=code, name=p.web_name, team=teams.get(p.team_id, "???"),
+                        position=p.position_name,
+                    )
+            gate = asyncio.Semaphore(_TRANSFERS_CONCURRENCY)
+
+            async def _one(key: int, entry_id: int) -> tuple[int, ClassicTransferRead | None]:
+                async with gate:
+                    try:
+                        rows = await client.get_manager_transfers(entry_id)
+                    except (httpx.HTTPError, ValueError) as exc:
+                        logger.warning("Could not fetch transfers for entry %s: %s", entry_id, exc)
+                        return key, None
+                return key, read_classic_transfers(rows, lookup)
+
+            results = await asyncio.gather(*(_one(k, e) for k, e in sorted(entries.items())))
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Could not fetch the player list for classic swap value: %s", exc)
+        return None
+    return {key: read for key, read in results if read is not None}
+
+
 def _swap_points_metadata(result: LeagueSeason) -> dict[str, object] | None:
     if result.swaps is None:
         return None
@@ -224,6 +296,12 @@ def _swap_points_metadata(result: LeagueSeason) -> dict[str, object] | None:
         "redrafts": result.swaps.redrafts,
         "unplaced_drafts": result.swaps.unplaced_drafts,
         "drafts_recorded": result.swaps.drafts_recorded,
+        "unreconciled": [
+            {"manager_key": key, "gameweek": gw} for key, gw in coverage.unreconciled
+        ],
+        "transfers_missing": coverage.transfers_missing,
+        "transfers_unavailable": coverage.transfers_unavailable,
+        "unplaced_transfers": coverage.unplaced_transfers,
     }
 
 
@@ -342,10 +420,15 @@ def _move_label(name_in: str, name_out: str, gameweek: int, value: int | None) -
 
 
 def _render_swaps(result: LeagueSeason) -> None:
-    table = Table(title="Waiver and free-agent moves", show_header=True, header_style="bold")
+    classic = result.fpl_format == "classic"
+    title = "Transfers" if classic else "Waiver and free-agent moves"
+    table = Table(title=title, show_header=True, header_style="bold")
     table.add_column("Manager")
     table.add_column("Moves", justify="right")
-    table.add_column("Net", justify="right")
+    table.add_column("Gain", justify="right")
+    if classic:
+        table.add_column("Hits", justify="right")
+        table.add_column("Net", justify="right")
     table.add_column("Hit rate", justify="right")
     table.add_column("Best")
     table.add_column("Worst")
@@ -354,10 +437,17 @@ def _render_swaps(result: LeagueSeason) -> None:
         sw = m.swaps
         if sw is None:
             continue
-        table.add_row(
+        row = [
             rich_escape(m.manager_name),
             str(sw.moves) if sw.measured == sw.moves else f"{sw.measured} of {sw.moves}",
             "-" if sw.total is None else f"{sw.total:+d}",
+        ]
+        if classic:
+            row += [
+                "-" if sw.hits is None else (f"-{sw.hits}" if sw.hits else "0"),
+                "-" if sw.net_total is None else f"{sw.net_total:+d}",
+            ]
+        row += [
             "-" if sw.hit_rate is None else f"{sw.hit_rate:.0%}",
             "-" if sw.best is None else rich_escape(_move_label(
                 sw.best.player_in.name, sw.best.player_out.name, sw.best.gameweek, sw.best.value,
@@ -367,11 +457,16 @@ def _render_swaps(result: LeagueSeason) -> None:
                 sw.worst.value,
             )),
             "-" if sw.regret_total is None else f"{sw.regret_total:+d}",
-        )
+        ]
+        table.add_row(*row)
     console.print(table)
+    hits_note = " Net takes off every hit taken." if classic else ""
+    firm_note = (
+        " Best and worst are drawn from firm pairings only." if classic else ""
+    )
     error_console.print(
-        "[dim]Net: the incoming player's points while he stayed, minus the outgoing player's "
-        "over the same gameweeks. * Regret: what the players let go have scored since, minus "
-        "what their squad places produced, counted once per squad place; positive means "
-        "keeping them would have done better.[/dim]",
+        "[dim]Gain: the incoming player's points while he stayed, minus the outgoing player's "
+        f"over the same gameweeks.{hits_note}{firm_note} * Regret: what the players let go "
+        "have scored since, minus what their squad places produced, counted once per squad "
+        "place; positive means keeping them would have done better.[/dim]",
     )

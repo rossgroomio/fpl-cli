@@ -213,7 +213,7 @@ Which namespace each payload's `id` is in, and whether the row carries `code`:
 | `league-recap` | `squad[]`, `captain`, `vice_captain`, `transfers[]`, `transactions[]`, `lost_claims[]`, `fines[].players[]` | no id | yes (`code`, `player_in_code`, `player_out_code`) |
 | `league-recap` | `metadata.standout_players.top_scorers[]`, `.blanks[]` | main, under `--draft` too | yes |
 | `league-recap` | `metadata.player_of_the_month.months[].player` | no id (`code` and name) | yes, the award's player id, which is FPL's `code` |
-| `league-season` | `data.ownership[]`, `data.contested_claims[]`, `data.swaps[]` and each manager's `swaps` best/worst moves (draft only) | no id (`code` and name) | yes; a player recorded with no `code` is left out and counted (`players.unresolved`, a qualifier for claims) rather than joined on his name |
+| `league-season` | `data.ownership[]`, `data.contested_claims[]` (draft only), `data.swaps[]` and each manager's `swaps` best/worst moves | no id (`code` and name) | yes; a player recorded with no `code` is left out and counted (`players.unresolved`, a qualifier for claims) rather than joined on his name |
 | `intel`, `intel show`, `intel resolve` | player notes, `intel resolve` rows | no id | yes, null where unresolved |
 | `squad grid` (classic and `--draft`) | `data[]` | no id (name, position, club) | no |
 | `squad` | `position_analysis.*.players[]`, `injury_risks[]`, `form_analysis.*[]` | no id | no |
@@ -2002,10 +2002,10 @@ fpl league-season --draft          # Use draft league
 fpl league-season --format json    # JSON envelope for scripting/agents
 ```
 
-Reads the ledger, so the classic measures make no network calls and work for any season
-still on disk. A draft league's swap measures also fetch every player's gameweek points (see
-below), and are left out, with a line saying so, when they cannot be had. What it measures,
-per manager:
+Reads the ledger, so the other measures make no network calls and work for any season still
+on disk. The swap measures also fetch every player's gameweek points (see below), and for
+classic each manager's transfer history; they are left out, with a line saying so, when either
+cannot be had. What it measures, per manager:
 
 - **Score spread** — mean, best, worst and standard deviation of gameweek scores, **net of
   transfer hits** (the figure the table moves on). A draft score has no hit to take off. The
@@ -2062,8 +2062,23 @@ saves and the lost-draft markers beside them (`metadata.swap_points.redrafts`); 
 can't be read or doesn't say its gameweek is counted in `unplaced_drafts` and named, and a
 season with no draft recorded at all says a redraft could not be seen. If the points can't be fetched at all, whether the network, an
 unwritable cache or a malformed file, the swap figures are `null` and the other measures stand.
-Trades are not in the moves feed, so they are not measured. Classic transfers are not measured
-yet.
+Trades are not in the moves feed, so they are not measured.
+
+Classic leagues get the same swap value and regret for transfers. The ledger does not itemise
+a wildcard or free-hit week's transfers, so they come from FPL's own transfer history for each
+manager, which FPL serves only for the season in progress: an earlier season's classic swap
+measures are left out and say why. Each gameweek's transfers collapse to the moves they amount
+to — a chain end to end, a player sold and bought back in the same slot to no move, one bought
+back in another slot handing that slot's place to whoever was sold for him — and a free hit's
+transfers are not moves at all; its gameweek is left out of every stay, since that squad was
+not the one held. Each collapsed gameweek must account for exactly the change between the
+recorded squads, or its moves are set aside and named (`unreconciled`). A move is **firm** when
+FPL's record settles which player replaced which: no other transfer in its position was
+confirmed with it (transfers confirmed together share a timestamp). Moves confirmed together in
+one position, which includes every multi-move wildcard position, pair in the order FPL lists
+them: they count towards totals but are never a best or worst move. Each move carries its
+gameweek's hit (`week_hit`), and each manager's `net_total` takes every hit in the span off
+the total once.
 
 **A gameweek that could not be measured is named, never scored as zero.** Every measure
 carries the gameweeks it covers, and gameweeks never captured, unreadable, reaching nobody,
@@ -2089,17 +2104,21 @@ coverage `used` and `unresolved` are counted over)
 — each carrying the `gameweeks` it covers. `data.ownership[]` (`code`, `name`, `position`,
 `spells[]`) and `data.contested_claims[]` (`gameweek`, `code`, `name`, `team`, `claimants`,
 `winner_manager_key`, `winner_manager_name`, `losers[]`) are draft-only and `null` for
-classic, as are `data.swaps[]` — one entry per move with `manager_key`, `manager_name`,
-`gameweek`, `kind`, `player_in` and `player_out` (`code`, `name`, `team`), `passed_through`,
+classic. `data.swaps[]` has one entry per move with `manager_key`, `manager_name`,
+`gameweek`, `kind` (`transfer` for classic), `player_in` and `player_out` (`code`, `name`,
+`team`), `passed_through`, `firm`, `group_size`, `week_hit` (classic; `null` for draft),
 `gameweeks` (counted), `skipped_gameweeks` (held but without usable points), `still_held` (never true for a stay a redraft cut short),
 `continues_place`, `in_points`, `out_points`, `value` and `regret` (`gameweeks`, `released_points`,
 `place_points`, `value`, `followed_codes`, `place_lost_at`) — and each manager's `swaps`
 (`gameweeks` read, `moves`, `measured`, `total`, `wins`, `losses`, `level`, `hit_rate`,
-`best`, `worst`, `regret_measured` (squad places, not moves), `regret_total`, `worst_regret`), `null` for classic. `metadata` carries `season`, `fpl_format`, `league_id`, `gameweek` (the through
+`best`, `worst`, `regret_measured` (squad places, not moves), `regret_total`, `worst_regret`,
+and for classic `hits` and `net_total`); the totals are `null`, never `0`, for a classic
+manager whose transfer history could not be read. `metadata` carries `season`, `fpl_format`, `league_id`, `gameweek` (the through
 point), `start_gameweek`, `manager_count`, `score_basis`, `hindsight_measures`, `gaps`
 (`uncaptured`, `unreadable`, `unreached`, `coarse`, `claims_unrecorded`), `swap_points`
-(draft only: `source`, `reachable`, `gameweeks` usable, `unpublished`, `unverified`, `disagreeing[]`,
-`uncoded_moves`, `closed_loops`, `redrafts`, `unplaced_drafts`, `drafts_recorded`; `null` for classic) and `qualifiers` —
+(`source`, `reachable`, `gameweeks` usable, `unpublished`, `unverified`, `disagreeing[]`,
+`uncoded_moves`, `closed_loops`, `redrafts`, `unplaced_drafts`, `drafts_recorded`, and for classic `unreconciled[]`,
+`transfers_missing`, `transfers_unavailable`, `unplaced_transfers`) and `qualifiers` —
 the sentences printed beneath the tables. Exits 1 with the shared `{"command", "error"}`
 envelope when no league id is configured for the format, or the season label is malformed.
 
