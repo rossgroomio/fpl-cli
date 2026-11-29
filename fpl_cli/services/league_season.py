@@ -1,0 +1,915 @@
+"""Season-to-date league measures, folded out of the league-history ledger (issue #566).
+
+`league-recap` answers "what happened this week" and `league-fines` "who owes
+what". This module answers "how has the season gone" with deterministic,
+name-free arithmetic over rows the ledger already holds -- slice 1 of #566,
+which needs no data source beyond it:
+
+- **Score spread**: mean, best, worst and standard deviation of each
+  manager's gameweek scores.
+- **All-play record**: every manager against every other, every gameweek.
+- **Points left on the bench** (hindsight): the best valid eleven from the
+  recorded fifteen, minus what counted, as `best_xi_selection` measures it
+  for `league-recap`'s Biggest Bench award -- so the two never disagree.
+- **Keeper choice**: the points from the keeper picked against the one
+  benched, and how often the benched one outscored him.
+- **Players used**, and starters who returned one point or fewer.
+- **Ownership spells** (draft): who held each player, and for which
+  gameweeks.
+- **Contested claims** (draft): a player more than one manager claimed in a
+  gameweek, and who got him.
+
+It reads the same way `league_history_fines` does -- `captured_gameweeks()`
+then `resolved_gameweek()`, which resolves duplicate rows per R3 -- and for
+the same reason: a reader that walks raw lines instead concludes things the
+resolved rows contradict (the vault prototype found "no lost claims" in
+gameweeks that had them). No persistence of its own.
+
+Rules this module holds to:
+
+- **A gameweek that could not be measured is named, never scored as zero.**
+  Every per-manager measure carries the gameweeks it covers, and the span's
+  gaps (never captured, unreadable, reaching nobody, coarse) come back as
+  finished sentences in `qualifiers`, the way the fines tally does it.
+- **Scores are net of transfer hits**, the figure the league table moves on
+  and the one the counters' gameweek streaks compare (`_net_gw_points`).
+  A draft row has no hit, so its score is its gross.
+- **An unknown-status row (R19) is no score.** The classic one records the
+  standings figure for a manager the capture never reached; it is good
+  enough to rank a gameweek on, but a season's spread or all-play built on it
+  would mix measured and borrowed numbers, so it is left out and the
+  gameweek named as a gap for that manager.
+- **Nothing assumes a small league.** All-play is pairwise and the output is
+  ordered by the measures themselves, never by arrival order: the standings
+  endpoint reorders every gameweek, and a stable sort over it leaks that
+  order into which of two tied rows comes first.
+"""
+
+from __future__ import annotations
+
+import statistics
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from fpl_cli.models.league_history import (
+    CaptureStatus,
+    FidelityTier,
+    LeagueFormat,
+    LeagueHistoryRow,
+    LedgerLostClaim,
+    LedgerPlayer,
+)
+from fpl_cli.services.best_xi import best_xi_selection
+from fpl_cli.services.league_history import LeagueHistoryError, LeagueHistoryStore
+from fpl_cli.utils.gameweek import format_gameweek_list
+
+if TYPE_CHECKING:
+    from fpl_cli.cli._league_recap_types import RecapManagerPlayer
+
+# A starter at or under this many points "returned one point or fewer": an
+# appearance, nothing more.
+LOW_RETURN_POINTS = 1
+
+# Which measures are judged with hindsight, so every surface can label them.
+HINDSIGHT_MEASURES = ("bench",)
+
+
+# ---------------------------------------------------------------------------
+# Shapes
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GameweekScore:
+    gameweek: int
+    points: int
+
+
+@dataclass(frozen=True)
+class ScoreSpread:
+    """A manager's gameweek scores, net of hits, over the gameweeks named."""
+
+    gameweeks: list[int]
+    mean: float | None
+    best: GameweekScore | None
+    worst: GameweekScore | None
+    stdev: float | None
+
+
+@dataclass(frozen=True)
+class AllPlayRecord:
+    """Every other measured manager, every measured gameweek.
+
+    A gameweek counts only where this manager has a score; each opponent
+    counts only where they do too, so `wins + draws + losses` is the number of
+    pairings actually compared, not `gameweeks * (managers - 1)`.
+    """
+
+    gameweeks: list[int]
+    wins: int
+    draws: int
+    losses: int
+
+    @property
+    def played(self) -> int:
+        return self.wins + self.draws + self.losses
+
+    @property
+    def win_share(self) -> float | None:
+        """Wins plus half the draws, over pairings played."""
+        if not self.played:
+            return None
+        return (self.wins + self.draws / 2) / self.played
+
+
+@dataclass(frozen=True)
+class BenchLosses:
+    """Points the best valid eleven would have added (hindsight)."""
+
+    gameweeks: list[int]
+    points: int
+    worst: GameweekScore | None
+
+
+@dataclass(frozen=True)
+class KeeperChoice:
+    """The keeper started against the one benched, in gameweeks with one of each.
+
+    `bench_keeper_came_on` counts the gameweeks the benched keeper was
+    auto-subbed in, so his points counted anyway; they still appear under
+    `benched_points` because the choice was the other keeper.
+    """
+
+    gameweeks: list[int]
+    started_points: int
+    benched_points: int
+    benched_outscored: int
+    bench_keeper_came_on: int
+
+
+@dataclass(frozen=True)
+class PlayersUsed:
+    """Distinct players held, and starters who returned a point or fewer.
+
+    `used` counts distinct player codes across every recorded squad;
+    `unresolved` counts squad entries with no code, which cannot be told
+    apart or together and so are not in `used`. `starts` and
+    `low_return_starts` count starters whose points counted, over
+    `gameweeks` -- the ones with no unresolved player whose zero is false.
+    """
+
+    gameweeks: list[int]
+    used: int
+    unresolved: int
+    starts: int
+    low_return_starts: int
+
+
+@dataclass(frozen=True)
+class ManagerSeason:
+    manager_key: int
+    manager_name: str
+    first_recorded_gameweek: int | None
+    last_recorded_gameweek: int | None
+    # Gameweeks inside their recorded span with no measured score: an
+    # unknown-status row, or a gameweek holding rows for others but none for
+    # them.
+    unmeasured_gameweeks: list[int]
+    scores: ScoreSpread
+    all_play: AllPlayRecord
+    bench: BenchLosses
+    keeper: KeeperChoice
+    players: PlayersUsed
+
+
+@dataclass(frozen=True)
+class OwnershipSpell:
+    """One unbroken hold of a player by one manager.
+
+    A gameweek with no recorded squad for that manager does not break a
+    spell -- nothing says he left -- but it is not counted in
+    `gameweeks_observed` either.
+    """
+
+    manager_key: int
+    manager_name: str
+    first_gameweek: int
+    last_gameweek: int
+    gameweeks_observed: int
+
+
+@dataclass(frozen=True)
+class PlayerOwnership:
+    code: int
+    name: str
+    position: str
+    spells: list[OwnershipSpell]
+
+
+@dataclass(frozen=True)
+class LosingClaim:
+    manager_key: int
+    manager_name: str
+    priority: int | None
+
+
+@dataclass(frozen=True)
+class ContestedClaim:
+    """A player claimed by two or more managers in one gameweek.
+
+    `winner_manager_key` is None when the ledger records the lost claims but
+    no row records the move that beat them -- the winner's row was unknown,
+    or the player went to a manager the capture did not reach.
+    """
+
+    gameweek: int
+    code: int
+    name: str
+    team: str
+    winner_manager_key: int | None
+    winner_manager_name: str | None
+    losers: list[LosingClaim]
+
+    @property
+    def claimants(self) -> int:
+        return len(self.losers) + (1 if self.winner_manager_key is not None else 0)
+
+
+@dataclass(frozen=True)
+class SeasonGaps:
+    uncaptured: list[int] = field(default_factory=list)
+    unreadable: list[int] = field(default_factory=list)
+    unreached: list[int] = field(default_factory=list)
+    # Holding at least one coarse row: headline numbers only, so the squad
+    # measures could not be taken there for those managers.
+    coarse: list[int] = field(default_factory=list)
+    # Draft: holding at least one reached row whose `lost_claims` is None,
+    # so contested claims there are unknown rather than absent.
+    claims_unrecorded: list[int] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class LeagueSeason:
+    season: str
+    fpl_format: LeagueFormat
+    league_id: int
+    start_gameweek: int
+    through_gameweek: int
+    managers: list[ManagerSeason]
+    gaps: SeasonGaps
+    # Draft only; None for classic, where neither measure applies.
+    ownership: list[PlayerOwnership] | None
+    contested_claims: list[ContestedClaim] | None
+    qualifiers: list[str]
+
+    @property
+    def has_records(self) -> bool:
+        return bool(self.managers)
+
+
+# ---------------------------------------------------------------------------
+# Reading one row
+# ---------------------------------------------------------------------------
+
+
+def _net_score(row: LeagueHistoryRow) -> int | None:
+    """The gameweek score, net of any hit, or None where none was measured."""
+    if row.capture_status is not CaptureStatus.OK or row.gross_points is None:
+        return None
+    return row.gross_points - (row.transfer_cost or 0)
+
+
+def _has_squad(row: LeagueHistoryRow) -> bool:
+    return (
+        row.capture_status is CaptureStatus.OK
+        and row.tier is FidelityTier.DETAILED
+        and bool(row.squad)
+    )
+
+
+def _started(player: LedgerPlayer) -> bool:
+    """Named in the starting eleven.
+
+    The ledger records who counted, not the slot, so the eleven is read back:
+    a player who counted and did not come off the bench (an auto-sub or a
+    Bench Boost bench slot) started, and so did one auto-subbed out, who
+    counts in classic for nothing and in draft for his own zero.
+    """
+    if player.auto_sub_out:
+        return True
+    return player.contributed and not player.auto_sub_in and not player.is_bench_boost_player
+
+
+def _as_recap_player(player: LedgerPlayer) -> RecapManagerPlayer:
+    """The ledger's squad entry in the shape `best_xi_selection` reads."""
+    return {
+        "name": player.name,
+        "team": player.team,
+        "position": player.position,
+        "code": player.code,
+        "points": player.points,
+        "is_captain": player.is_captain,
+        "is_vice_captain": player.is_vice_captain,
+        "contributed": player.contributed,
+        "is_bench_boost_player": player.is_bench_boost_player,
+        "auto_sub_in": player.auto_sub_in,
+        "auto_sub_out": player.auto_sub_out,
+        "red_cards": player.red_cards,
+        "unmatched": player.unmatched,
+        "had_fixture": player.had_fixture,
+    }
+
+
+def _captain_played(row: LeagueHistoryRow) -> bool:
+    """Whether the captain's own points were the doubled ones.
+
+    The recorded captaincy says so directly where it was captured; otherwise
+    the squad does, since a captain who played counted.
+    """
+    if row.captain is not None and row.captain.played is not None:
+        return row.captain.played
+    return any(p.is_captain and p.contributed for p in row.squad)
+
+
+def _bench_gain(row: LeagueHistoryRow) -> int:
+    squad = [_as_recap_player(p) for p in row.squad]
+    return best_xi_selection(squad, captain_played=_captain_played(row)).gain
+
+
+# ---------------------------------------------------------------------------
+# Sweep state
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Manager:
+    manager_key: int
+    manager_name: str
+    first_recorded: int | None = None
+    last_recorded: int | None = None
+    scores: dict[int, int] = field(default_factory=dict)
+    bench: dict[int, int] = field(default_factory=dict)
+    keeper_gameweeks: list[int] = field(default_factory=list)
+    keeper_started: int = 0
+    keeper_benched: int = 0
+    keeper_outscored: int = 0
+    keeper_came_on: int = 0
+    squad_gameweeks: list[int] = field(default_factory=list)
+    codes_used: set[int] = field(default_factory=set)
+    unresolved: int = 0
+    points_gameweeks: list[int] = field(default_factory=list)
+    starts: int = 0
+    low_return_starts: int = 0
+    wins: int = 0
+    draws: int = 0
+    losses: int = 0
+
+
+@dataclass
+class _OpenSpell:
+    manager_key: int
+    first: int
+    last: int
+    observed: int
+
+
+def _record_squad(acc: _Manager, row: LeagueHistoryRow, gameweek: int) -> None:
+    acc.squad_gameweeks.append(gameweek)
+    for player in row.squad:
+        if player.code is None:
+            acc.unresolved += 1
+        else:
+            acc.codes_used.add(player.code)
+
+    # A draft player the main game could not match carries a false zero, so
+    # nothing that reads points can be measured from this squad.
+    if any(p.unmatched for p in row.squad):
+        return
+
+    acc.points_gameweeks.append(gameweek)
+    for player in row.squad:
+        if _started(player) and not player.auto_sub_out:
+            acc.starts += 1
+            if player.points <= LOW_RETURN_POINTS:
+                acc.low_return_starts += 1
+
+    acc.bench[gameweek] = _bench_gain(row)
+
+    # Bench Boost counts both keepers, so no choice was made between them.
+    if row.active_chip == "bboost":
+        return
+    keepers = [p for p in row.squad if p.position == "GK"]
+    started = [p for p in keepers if _started(p)]
+    benched = [p for p in keepers if not _started(p)]
+    if len(started) != 1 or len(benched) != 1:
+        return
+    acc.keeper_gameweeks.append(gameweek)
+    acc.keeper_started += started[0].points
+    acc.keeper_benched += benched[0].points
+    if benched[0].points > started[0].points:
+        acc.keeper_outscored += 1
+    if benched[0].auto_sub_in:
+        acc.keeper_came_on += 1
+
+
+def _fold_all_play(accumulators: dict[int, _Manager], scores: dict[int, int]) -> None:
+    for key, points in scores.items():
+        acc = accumulators[key]
+        for other_key, other in scores.items():
+            if other_key == key:
+                continue
+            if points > other:
+                acc.wins += 1
+            elif points == other:
+                acc.draws += 1
+            else:
+                acc.losses += 1
+
+
+def _fold_spells(
+    row: LeagueHistoryRow,
+    gameweek: int,
+    observed: dict[int, set[int]],
+    open_spells: dict[tuple[int, int], _OpenSpell],
+    closed: dict[int, list[_OpenSpell]],
+    latest: dict[int, LedgerPlayer],
+) -> None:
+    key = row.manager_key
+    for player in row.squad:
+        if player.code is None:
+            continue
+        latest[player.code] = player
+        spell_key = (player.code, key)
+        spell = open_spells.get(spell_key)
+        if spell is not None and all(
+            g not in observed[key] for g in range(spell.last + 1, gameweek)
+        ):
+            spell.last = gameweek
+            spell.observed += 1
+            continue
+        if spell is not None:
+            closed.setdefault(player.code, []).append(spell)
+        open_spells[spell_key] = _OpenSpell(key, gameweek, gameweek, 1)
+
+
+def _priority_rank(priority: int | None) -> tuple[bool, int]:
+    """First choice first; a free-agent claim, which carries no priority, last."""
+    return (priority is None, priority or 0)
+
+
+def _contested_claims(
+    gameweek: int,
+    resolved: dict[int, LeagueHistoryRow],
+    names: dict[int, str],
+) -> tuple[list[ContestedClaim], int]:
+    """Group a gameweek's lost claims by player, and find who got each.
+
+    The same races `contested_draft_claims()` in `_league_recap_types.py`
+    finds for the weekly recap (issue #330), read off resolved ledger rows and
+    keyed by manager rather than display name, so two managers sharing a name
+    stay two. Its rules hold here too: a manager who lost several claims on
+    one player wanted him once, at the best priority they gave him; the
+    winner is whoever's accepted move brought him in, the one whose kind
+    matches the beaten claims where the feed holds more than one; the winner
+    is never also among the beaten; and a race with nobody beaten is none.
+
+    Returns the claims and how many lost claims carried no player code:
+    those cannot be grouped with anyone else's without joining on a name.
+    """
+    wanted: dict[int, dict[int, LedgerLostClaim]] = {}
+    uncoded = 0
+    for key, row in sorted(resolved.items()):
+        for claim in row.lost_claims or ():
+            code = claim.player_in_code
+            if code is None:
+                uncoded += 1
+                continue
+            mine = wanted.setdefault(code, {})
+            known = mine.get(key)
+            if known is None or _priority_rank(claim.priority) < _priority_rank(known.priority):
+                mine[key] = claim
+
+    accepted: dict[int, list[tuple[int, str]]] = {}
+    for key, row in sorted(resolved.items()):
+        if row.capture_status is not CaptureStatus.OK:
+            continue
+        for move in row.transactions:
+            if move.player_in_code in wanted:
+                accepted.setdefault(move.player_in_code, []).append((key, move.kind))
+
+    claims: list[ContestedClaim] = []
+    for code, by_manager in wanted.items():
+        kinds = {c.kind for c in by_manager.values()}
+        moves = accepted.get(code, [])
+        winner = next((k for k, kind in moves if kind in kinds), moves[0][0] if moves else None)
+        beaten = sorted(
+            ((k, c) for k, c in by_manager.items() if k != winner),
+            key=lambda pair: (_priority_rank(pair[1].priority), pair[0]),
+        )
+        if not beaten:
+            continue
+        label = next(iter(by_manager.values()))
+        claims.append(ContestedClaim(
+            gameweek=gameweek,
+            code=code,
+            name=label.player_in,
+            team=label.player_in_team,
+            winner_manager_key=winner,
+            winner_manager_name=names.get(winner) if winner is not None else None,
+            losers=[
+                LosingClaim(manager_key=k, manager_name=names.get(k, ""), priority=c.priority)
+                for k, c in beaten
+            ],
+        ))
+    claims.sort(key=lambda c: (
+        c.gameweek,
+        -c.claimants,
+        tuple(_priority_rank(loser.priority) for loser in c.losers),
+        c.name,
+        c.code,
+    ))
+    return claims, uncoded
+
+
+# ---------------------------------------------------------------------------
+# Qualifiers
+# ---------------------------------------------------------------------------
+
+
+def _qualifiers(
+    gaps: SeasonGaps,
+    managers: list[ManagerSeason],
+    start_gameweek: int,
+    *,
+    unresolved_claims: int,
+    is_draft: bool,
+) -> list[str]:
+    lines: list[str] = []
+    if gaps.uncaptured:
+        lines.append(
+            f"{format_gameweek_list(gaps.uncaptured)} was never captured, so no measure "
+            f"counts it for anyone.",
+        )
+    if gaps.unreadable:
+        lines.append(
+            f"{format_gameweek_list(gaps.unreadable)} could not be read and is left out; move "
+            f"the file aside and re-run the recap to recapture it.",
+        )
+    if gaps.unreached:
+        lines.append(
+            f"{format_gameweek_list(gaps.unreached)} was captured but reached nobody, so no "
+            f"measure counts it; re-run the recap to retry it.",
+        )
+    if gaps.coarse:
+        lines.append(
+            f"{format_gameweek_list(gaps.coarse)} holds headline numbers only for some "
+            f"managers, so bench, keeper and player measures skip it for them.",
+        )
+    if is_draft and gaps.claims_unrecorded:
+        lines.append(
+            f"{format_gameweek_list(gaps.claims_unrecorded)} holds no record of lost claims, so "
+            f"a contest there is unknown, not absent; 'fpl league-recap --backfill-detail' "
+            f"re-records them while the feed still serves the gameweek.",
+        )
+    if unresolved_claims:
+        lines.append(
+            f"{unresolved_claims} lost claim(s) name a player with no code and are left out of "
+            f"the contested claims.",
+        )
+    for manager in managers:
+        joined = manager.first_recorded_gameweek
+        if joined is not None and joined > start_gameweek:
+            lines.append(
+                f"{manager.manager_name}: recorded history begins at GW{joined}, so their "
+                f"measures cover fewer gameweeks.",
+            )
+        if manager.unmeasured_gameweeks:
+            lines.append(
+                f"{manager.manager_name}: no score was measured in "
+                f"{format_gameweek_list(manager.unmeasured_gameweeks)}.",
+            )
+    lines.append(
+        "Points left on the bench are hindsight: the best valid eleven from the recorded "
+        "squad on the points it scored, any formation, with the armband left where it was.",
+    )
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Public entry point
+# ---------------------------------------------------------------------------
+
+
+def build_league_season(store: LeagueHistoryStore, through_gameweek: int) -> LeagueSeason:
+    """Fold one partition's ledger into season-to-date measures.
+
+    The span starts at the partition's earliest captured gameweek, which
+    never invents a gap before the league's own first row. Never raises for a
+    store problem: an unreadable gameweek is named in the qualifiers and left
+    out, as every other ledger reader does (R4).
+    """
+    is_draft = store.fpl_format == "draft"
+    captured = [gw for gw in store.captured_gameweeks() if gw <= through_gameweek]
+    captured_set = set(captured)
+    start_gameweek = captured[0] if captured else 1
+
+    accumulators: dict[int, _Manager] = {}
+    uncaptured: list[int] = []
+    unreadable: list[int] = []
+    unreached: list[int] = []
+    coarse: list[int] = []
+    claims_unrecorded: list[int] = []
+    present: dict[int, set[int]] = {}
+    populated: list[int] = []
+
+    observed: dict[int, set[int]] = {}
+    open_spells: dict[tuple[int, int], _OpenSpell] = {}
+    closed_spells: dict[int, list[_OpenSpell]] = {}
+    latest_player: dict[int, LedgerPlayer] = {}
+    contested: list[ContestedClaim] = []
+    unresolved_claims = 0
+
+    for gameweek in range(start_gameweek, through_gameweek + 1):
+        if gameweek not in captured_set:
+            uncaptured.append(gameweek)
+            continue
+        try:
+            resolved = store.resolved_gameweek(gameweek)
+        except LeagueHistoryError as exc:
+            store.log_unreadable(gameweek, exc, context="left out of the season measures")
+            unreadable.append(gameweek)
+            continue
+        if not resolved:
+            uncaptured.append(gameweek)
+            continue
+        reached_nobody = all(
+            r.capture_status is CaptureStatus.UNKNOWN for r in resolved.values()
+        )
+        if reached_nobody:
+            unreached.append(gameweek)
+        populated.append(gameweek)
+
+        scores: dict[int, int] = {}
+        for key, row in sorted(resolved.items()):
+            acc = accumulators.get(key)
+            if acc is None:
+                acc = accumulators[key] = _Manager(key, row.manager_name)
+            acc.manager_name = row.manager_name
+            if acc.first_recorded is None:
+                acc.first_recorded = gameweek
+            acc.last_recorded = gameweek
+            # A gameweek that reached nobody is stated once for the league,
+            # so it is no personal gap.
+            if not reached_nobody:
+                present.setdefault(key, set()).add(gameweek)
+
+            score = _net_score(row)
+            if score is not None:
+                scores[key] = score
+                acc.scores[gameweek] = score
+            if row.capture_status is CaptureStatus.OK and row.tier is FidelityTier.COARSE:
+                if gameweek not in coarse:
+                    coarse.append(gameweek)
+            if _has_squad(row):
+                _record_squad(acc, row, gameweek)
+                observed.setdefault(key, set()).add(gameweek)
+
+        _fold_all_play(accumulators, scores)
+
+        if is_draft:
+            reached = [r for r in resolved.values() if r.capture_status is CaptureStatus.OK]
+            if any(r.lost_claims is None for r in reached):
+                claims_unrecorded.append(gameweek)
+            names = {k: r.manager_name for k, r in resolved.items()}
+            claims, uncoded = _contested_claims(gameweek, resolved, names)
+            contested.extend(claims)
+            unresolved_claims += uncoded
+            for row in resolved.values():
+                if _has_squad(row):
+                    _fold_spells(row, gameweek, observed, open_spells, closed_spells, latest_player)
+
+    last_populated = populated[-1] if populated else None
+    managers = [
+        _finish_manager(acc, present.get(acc.manager_key, set()), through_gameweek, last_populated)
+        for acc in accumulators.values()
+    ]
+    managers.sort(key=_manager_order)
+
+    ownership: list[PlayerOwnership] | None = None
+    if is_draft:
+        names = {m.manager_key: m.manager_name for m in managers}
+        for spell_key, spell in open_spells.items():
+            closed_spells.setdefault(spell_key[0], []).append(spell)
+        ownership = []
+        for code, spells in closed_spells.items():
+            player = latest_player[code]
+            ownership.append(PlayerOwnership(
+                code=code,
+                name=player.name,
+                position=player.position,
+                spells=[
+                    OwnershipSpell(
+                        manager_key=s.manager_key,
+                        manager_name=names.get(s.manager_key, ""),
+                        first_gameweek=s.first,
+                        last_gameweek=s.last,
+                        gameweeks_observed=s.observed,
+                    )
+                    for s in sorted(spells, key=lambda s: (s.first, s.manager_key))
+                ],
+            ))
+        ownership.sort(key=lambda p: (-len(p.spells), p.name, p.code))
+
+    gaps = SeasonGaps(
+        uncaptured=uncaptured,
+        unreadable=unreadable,
+        unreached=unreached,
+        coarse=coarse,
+        claims_unrecorded=claims_unrecorded,
+    )
+    if managers:
+        qualifiers = _qualifiers(
+            gaps, managers, start_gameweek,
+            unresolved_claims=unresolved_claims, is_draft=is_draft,
+        )
+    else:
+        qualifiers = [
+            f"No league history has been recorded through GW{through_gameweek}, so there is "
+            f"nothing to measure.",
+        ]
+
+    return LeagueSeason(
+        season=store.season,
+        fpl_format=store.fpl_format,
+        league_id=store.league_id,
+        start_gameweek=start_gameweek,
+        through_gameweek=through_gameweek,
+        managers=managers,
+        gaps=gaps,
+        ownership=ownership,
+        contested_claims=contested if is_draft else None,
+        qualifiers=qualifiers,
+    )
+
+
+def _finish_manager(
+    acc: _Manager, present: set[int], through_gameweek: int, last_populated: int | None,
+) -> ManagerSeason:
+    scored = sorted(acc.scores)
+    values = [acc.scores[gw] for gw in scored]
+    best = max(scored, key=lambda gw: (acc.scores[gw], -gw), default=None)
+    worst = min(scored, key=lambda gw: (acc.scores[gw], gw), default=None)
+
+    # Still in the league means their span runs to the end of the window, so a
+    # trailing gap is theirs too; a manager who left is measured to their last row.
+    first, last = acc.first_recorded, acc.last_recorded
+    end = through_gameweek if last is not None and last == last_populated else last
+    span = set(range(first, end + 1)) if first is not None and end is not None else set()
+    unmeasured = sorted(span - set(scored))
+    # Gameweeks nobody was recorded in are stated once for the whole league,
+    # not repeated under every manager.
+    unmeasured = [gw for gw in unmeasured if gw in present]
+
+    bench_gws = sorted(acc.bench)
+    bench_worst = max(bench_gws, key=lambda gw: (acc.bench[gw], -gw), default=None)
+
+    return ManagerSeason(
+        manager_key=acc.manager_key,
+        manager_name=acc.manager_name,
+        first_recorded_gameweek=first,
+        last_recorded_gameweek=last,
+        unmeasured_gameweeks=unmeasured,
+        scores=ScoreSpread(
+            gameweeks=scored,
+            mean=round(statistics.fmean(values), 1) if values else None,
+            best=GameweekScore(best, acc.scores[best]) if best is not None else None,
+            worst=GameweekScore(worst, acc.scores[worst]) if worst is not None else None,
+            stdev=round(statistics.pstdev(values), 1) if values else None,
+        ),
+        all_play=AllPlayRecord(
+            gameweeks=scored, wins=acc.wins, draws=acc.draws, losses=acc.losses,
+        ),
+        bench=BenchLosses(
+            gameweeks=bench_gws,
+            points=sum(acc.bench.values()),
+            worst=(
+                GameweekScore(bench_worst, acc.bench[bench_worst])
+                if bench_worst is not None and acc.bench[bench_worst] > 0 else None
+            ),
+        ),
+        keeper=KeeperChoice(
+            gameweeks=acc.keeper_gameweeks,
+            started_points=acc.keeper_started,
+            benched_points=acc.keeper_benched,
+            benched_outscored=acc.keeper_outscored,
+            bench_keeper_came_on=acc.keeper_came_on,
+        ),
+        players=PlayersUsed(
+            gameweeks=acc.points_gameweeks,
+            used=len(acc.codes_used),
+            unresolved=acc.unresolved,
+            starts=acc.starts,
+            low_return_starts=acc.low_return_starts,
+        ),
+    )
+
+
+def _manager_order(manager: ManagerSeason) -> tuple[float, float, int]:
+    """All-play win share first, then mean score, then the key.
+
+    Ordered on the measures themselves, never on arrival order, so a tie
+    always lands the same way whatever order the standings endpoint served.
+    """
+    share = manager.all_play.win_share
+    mean = manager.scores.mean
+    return (-(share if share is not None else -1.0), -(mean if mean is not None else -1.0),
+            manager.manager_key)
+
+
+# ---------------------------------------------------------------------------
+# Serialisation
+# ---------------------------------------------------------------------------
+
+
+def _score(entry: GameweekScore | None) -> dict[str, int] | None:
+    return None if entry is None else {"gameweek": entry.gameweek, "points": entry.points}
+
+
+def serialize_manager_season(manager: ManagerSeason) -> dict[str, object]:
+    scores, all_play, bench = manager.scores, manager.all_play, manager.bench
+    keeper, players = manager.keeper, manager.players
+    return {
+        "manager_key": manager.manager_key,
+        "manager_name": manager.manager_name,
+        "first_recorded_gameweek": manager.first_recorded_gameweek,
+        "last_recorded_gameweek": manager.last_recorded_gameweek,
+        "unmeasured_gameweeks": manager.unmeasured_gameweeks,
+        "scores": {
+            "gameweeks": scores.gameweeks,
+            "mean": scores.mean,
+            "best": _score(scores.best),
+            "worst": _score(scores.worst),
+            "stdev": scores.stdev,
+        },
+        "all_play": {
+            "gameweeks": all_play.gameweeks,
+            "wins": all_play.wins,
+            "draws": all_play.draws,
+            "losses": all_play.losses,
+            "win_share": round(all_play.win_share, 3) if all_play.win_share is not None else None,
+        },
+        "bench": {
+            "gameweeks": bench.gameweeks,
+            "points": bench.points,
+            "worst": _score(bench.worst),
+            "hindsight": True,
+        },
+        "keeper": {
+            "gameweeks": keeper.gameweeks,
+            "started_points": keeper.started_points,
+            "benched_points": keeper.benched_points,
+            "benched_outscored": keeper.benched_outscored,
+            "bench_keeper_came_on": keeper.bench_keeper_came_on,
+        },
+        "players": {
+            "gameweeks": players.gameweeks,
+            "used": players.used,
+            "unresolved": players.unresolved,
+            "starts": players.starts,
+            "low_return_starts": players.low_return_starts,
+        },
+    }
+
+
+def serialize_ownership(player: PlayerOwnership) -> dict[str, object]:
+    return {
+        "code": player.code,
+        "name": player.name,
+        "position": player.position,
+        "spells": [
+            {
+                "manager_key": s.manager_key,
+                "manager_name": s.manager_name,
+                "first_gameweek": s.first_gameweek,
+                "last_gameweek": s.last_gameweek,
+                "gameweeks_observed": s.gameweeks_observed,
+            }
+            for s in player.spells
+        ],
+    }
+
+
+def serialize_contested_claim(claim: ContestedClaim) -> dict[str, object]:
+    return {
+        "gameweek": claim.gameweek,
+        "code": claim.code,
+        "name": claim.name,
+        "team": claim.team,
+        "claimants": claim.claimants,
+        "winner_manager_key": claim.winner_manager_key,
+        "winner_manager_name": claim.winner_manager_name,
+        "losers": [
+            {"manager_key": c.manager_key, "manager_name": c.manager_name, "priority": c.priority}
+            for c in claim.losers
+        ],
+    }

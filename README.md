@@ -62,6 +62,7 @@ $ fpl league                       # Live league standings
 $ fpl league-recap                 # Awards, standout players, standings movement, and streaks
 $ fpl league-recap --summarise     # Add the LLM editorial for the group chat
 $ fpl league-fines                 # Who owes what this season, and which weeks were ruled
+$ fpl league-season                # How the season has gone: spread, all-play, bench, keepers, players used
 ```
 
 `review --summarise` writes its "Next Week" section against next gameweek's fixtures —
@@ -295,6 +296,7 @@ $ fpl status --format json
 $ fpl fdr --blanks --format json
 $ fpl league-recap --format json
 $ fpl league-fines --format json
+$ fpl league-season --format json
 ```
 
 Failures come back on the same stream: `{"command", "error"}` on stdout with exit code 1.

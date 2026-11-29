@@ -23,6 +23,7 @@ from fpl_cli.cli.intel import intel_group
 from fpl_cli.cli.league import league_command
 from fpl_cli.cli.league_fines import league_fines_command
 from fpl_cli.cli.league_recap import league_recap_command
+from fpl_cli.cli.league_season import league_season_command
 from fpl_cli.cli.player import player_command
 from fpl_cli.cli.preview import preview_command
 from fpl_cli.cli.price_changes import price_changes_command
@@ -96,6 +97,7 @@ main.add_command(returnees_command)
 main.add_command(review_command)
 main.add_command(league_recap_command)
 main.add_command(league_fines_command)
+main.add_command(league_season_command)
 main.add_command(preview_command)
 main.add_command(transfer_eval_command)
 main.add_command(allocate_command)
