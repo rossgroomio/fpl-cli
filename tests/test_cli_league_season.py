@@ -9,11 +9,12 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from click.testing import CliRunner
 
+from fpl_cli.cli.league_season import _fetch_classic_transfers as _real_fetch_classic_transfers
 from fpl_cli.cli.league_season import _fetch_swap_points as _real_fetch_swap_points
 from fpl_cli.cli.league_season import league_season_command
 from fpl_cli.models.league_history import LedgerLostClaim, LedgerPlayer, LedgerTransaction
 from fpl_cli.services.league_history import LeagueHistoryStore
-from tests.conftest import make_history_row
+from tests.conftest import make_history_row, make_player, make_team
 
 SEASON = "2026-27"
 LEAGUE_ID = 42
@@ -40,6 +41,15 @@ def _no_points_fetch():
     """The draft swap measures fetch player points; no test reaches the network."""
     with patch(
         "fpl_cli.cli.league_season._fetch_swap_points", new=AsyncMock(return_value=None),
+    ) as fetch:
+        yield fetch
+
+
+@pytest.fixture(autouse=True)
+def _no_transfers_fetch():
+    """Classic swap measures fetch FPL's transfer history; no test reaches the network."""
+    with patch(
+        "fpl_cli.cli.league_season._fetch_classic_transfers", new=AsyncMock(return_value=None),
     ) as fetch:
         yield fetch
 
@@ -342,15 +352,103 @@ class TestSwapValue:
         assert "Target" in output
         assert "(+0)" in output
 
-    def test_classic_fetches_nothing_and_carries_no_swaps(self, _no_points_fetch):
-        _seed_classic()
+
+
+class TestClassicSwapValue:
+    def _seed(self) -> None:
+        # Alice sells P105 (a MID) for Target before GW2 and takes a 4-point hit.
+        store = _store()
+        gw2 = [p for p in _squad(100) if p.code != 105]
+        gw2.append(LedgerPlayer(name="Target", team="CHE", position="MID", code=777, points=2,
+                                contributed=True))
+        store.append_rows(1, [_row(1, 1, "Alice", gross_points=40, transfer_cost=0,
+                                   squad=_squad(100))])
+        store.append_rows(2, [_row(2, 1, "Alice", gross_points=40, transfer_cost=4, squad=gw2)])
+
+    def _transfers(self, sold_element: int = 5):
+        from fpl_cli.services.league_season_classic_moves import (
+            ClassicPlayer,
+            read_classic_transfers,
+        )
+
+        lookup = {
+            5: ClassicPlayer(code=105, name="P105", team="ARS", position="MID"),
+            6: ClassicPlayer(code=106, name="P106", team="ARS", position="MID"),
+            77: ClassicPlayer(code=777, name="Target", team="CHE", position="MID"),
+        }
+        rows = [{"element_in": 77, "element_out": sold_element, "event": 2,
+                 "time": "2026-08-20T10:00:00.123Z"}]
+        return {1: read_classic_transfers(rows, lookup)}
+
+    def test_a_transfer_is_measured_and_the_hit_netted(self, _no_points_fetch, _no_transfers_fetch):
+        self._seed()
+        points = {gw: _recorded_points(777) for gw in (1, 2)}
+        points[2][105] = 7
+        _no_points_fetch.return_value = points
+        _no_transfers_fetch.return_value = self._transfers()
 
         payload = _payload(_invoke(["--format", "json"]))
 
-        assert payload["data"]["swaps"] is None
-        assert payload["metadata"]["swap_points"] is None
-        assert payload["data"]["managers"][0]["swaps"] is None
-        _no_points_fetch.assert_not_awaited()
+        move = payload["data"]["swaps"][0]
+        assert move["kind"] == "transfer"
+        assert move["value"] == -5
+        assert move["firm"] is True
+        assert move["week_hit"] == 4
+        alice = payload["data"]["managers"][0]["swaps"]
+        assert (alice["total"], alice["hits"], alice["net_total"]) == (-5, 4, -9)
+        _no_transfers_fetch.assert_awaited_once_with({1: 1})
+
+    def test_a_set_aside_week_is_named_on_the_manager_and_the_table_still_shows(
+        self, _no_points_fetch, _no_transfers_fetch,
+    ):
+        self._seed()
+        _no_points_fetch.return_value = {gw: _recorded_points(777) for gw in (1, 2)}
+        # FPL lists P106 sold, the squad shows P105 gone: the two do not agree.
+        _no_transfers_fetch.return_value = self._transfers(sold_element=6)
+
+        payload = _payload(_invoke(["--format", "json"]))
+
+        alice = payload["data"]["managers"][0]["swaps"]
+        assert alice["set_aside"] == [2]
+        assert (alice["moves"], alice["total"], alice["net_total"]) == (0, None, None)
+        assert alice["hits"] == 4
+        swap_points = payload["metadata"]["swap_points"]
+        assert swap_points["unreconciled"] == [{"manager_key": 1, "gameweek": 2}]
+        assert swap_points["unchecked"] == []
+        output = _invoke().output
+        assert "Transfers" in output
+        assert "GW2" in output
+
+    def test_an_earlier_season_says_why_classic_swaps_cannot_be_taken(self, _no_transfers_fetch):
+        store = LeagueHistoryStore("2025-26", "classic", LEAGUE_ID)
+        store.append_rows(1, [make_history_row(
+            season="2025-26", league_id=LEAGUE_ID, gameweek=1, manager_key=1,
+            manager_name="Alice", gross_points=40, squad=_squad(100),
+        )])
+
+        payload = _payload(_invoke(["--season", "2025-26", "--format", "json"]))
+
+        assert any("only for the season in progress" in q for q in payload["metadata"]["qualifiers"])
+        _no_transfers_fetch.assert_not_awaited()
+
+    def test_unreachable_transfers_are_named(self):
+        self._seed()
+
+        payload = _payload(_invoke(["--format", "json"]))
+
+        assert payload["data"]["swaps"] == []
+        assert any("transfer history could not be fetched" in q
+                   for q in payload["metadata"]["qualifiers"])
+
+    def test_the_table_shows_hits_and_net(self, _no_points_fetch, _no_transfers_fetch):
+        self._seed()
+        _no_points_fetch.return_value = {gw: _recorded_points(777) for gw in (1, 2)}
+        _no_transfers_fetch.return_value = self._transfers()
+
+        output = _invoke().output.replace("\n", "")
+
+        assert "Transfers" in output
+        assert "Hits" in output
 
 
 def test_an_unreachable_dataset_degrades_to_none():
@@ -387,3 +485,87 @@ def test_an_unreachable_dataset_degrades_to_none():
         ):
             _Failing.error = error
             assert asyncio.run(_real_fetch_swap_points(SEASON, [1, 2, 3])) is None
+
+
+class TestClassicTransferFetch:
+    """The per-manager transfer fetch isolates a bad answer to the manager it came from.
+
+    Anything else that escapes gives exit 1 and nothing on stdout under
+    `--format json` (#170), losing every other manager's measures with it.
+    """
+
+    @staticmethod
+    def _client(bodies: dict[int, Any], players_error: Exception | None = None):
+        class _Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return None
+
+            async def get_players(self):
+                if players_error is not None:
+                    raise players_error
+                return [
+                    make_player(id=5, code=105, web_name="P105", team_id=1),
+                    make_player(id=77, code=777, web_name="Target", team_id=1),
+                ]
+
+            async def get_teams(self):
+                return [make_team(id=1, short_name="ARS")]
+
+            async def get_manager_transfers(self, entry_id):
+                body = bodies[entry_id]
+                if isinstance(body, Exception):
+                    raise body
+                return body
+
+        return _Client
+
+    @staticmethod
+    def _fetch(client, entries: dict[int, int]):
+        import asyncio
+
+        with patch("fpl_cli.api.fpl.FPLClient", client):
+            return asyncio.run(_real_fetch_classic_transfers(entries))
+
+    GOOD = [{"element_in": 77, "element_out": 5, "event": 2, "time": "2026-08-20T10:00:00.123Z"}]
+
+    def test_a_good_history_is_read(self):
+        result = self._fetch(self._client({11: self.GOOD}), {1: 11})
+
+        assert result is not None and set(result) == {1}
+        assert list(result[1].by_gameweek) == [2]
+
+    def test_a_bad_answer_for_one_manager_leaves_that_manager_out_and_the_rest_in(self):
+        import httpx
+
+        bad_bodies: list[Any] = [
+            httpx.ConnectError("offline"),
+            PermissionError("cache is read-only"),
+            ValueError("not json"),
+            {"detail": "Not found."},
+            None,
+            "not a list",
+        ]
+        for bad in bad_bodies:
+            result = self._fetch(self._client({11: self.GOOD, 12: bad}), {1: 11, 2: 12})
+
+            assert result is not None, bad
+            assert set(result) == {1}, bad
+
+    def test_a_malformed_row_is_counted_not_fatal(self):
+        body = ["not a row", None, *self.GOOD]
+
+        result = self._fetch(self._client({11: body}), {1: 11})
+
+        assert result is not None
+        assert result[1].unplaced == 2
+        assert list(result[1].by_gameweek) == [2]
+
+    def test_an_unreadable_player_list_gives_none(self):
+        for error in (PermissionError("cache is read-only"), ValueError("not json")):
+            assert self._fetch(self._client({}, players_error=error), {1: 11}) is None

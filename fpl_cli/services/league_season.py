@@ -81,6 +81,7 @@ from fpl_cli.utils.gameweek import format_gameweek_list
 
 if TYPE_CHECKING:
     from fpl_cli.cli._league_recap_types import RecapManagerPlayer
+    from fpl_cli.services.league_season_classic_moves import ClassicTransferRead
 
 # A starter at or under this many points "returned one point or fewer": an
 # appearance, nothing more.
@@ -665,6 +666,8 @@ def _qualifiers(
 def _swap_qualifiers(swaps: LeagueSwaps) -> list[str]:
     coverage = swaps.coverage
     lines: list[str] = []
+    if coverage.transfers_unavailable:
+        lines.append(coverage.transfers_unavailable)
     if coverage.unreachable:
         lines.append(
             f"Swap value and squad-place regret need every player's points, from {POINTS_SOURCE}, "
@@ -687,6 +690,44 @@ def _swap_qualifiers(swaps: LeagueSwaps) -> list[str]:
             f"GW{gameweek}: the player points dataset disagrees with the recorded squads for "
             f"{count} player(s), so swap value and regret leave it out on both sides of every "
             f"move.",
+        )
+    if coverage.transfers_missing:
+        lines.append(
+            f"{len(coverage.transfers_missing)} manager(s)' transfer history could not be "
+            f"fetched, so their swap measures are left out rather than scored as zero.",
+        )
+    if coverage.unreconciled:
+        lines.append(
+            f"{len(coverage.unreconciled)} manager-gameweek(s) "
+            f"({format_gameweek_list(gw for _, gw in coverage.unreconciled)}): the transfers FPL "
+            f"lists don't account for the change of recorded squad, or none are listed for a "
+            f"gameweek whose squad changed, so those moves are set aside rather than measured "
+            f"on a pairing that can't be right.",
+        )
+    if coverage.unchecked:
+        lines.append(
+            f"{len(coverage.unchecked)} manager-gameweek(s) "
+            f"({format_gameweek_list(gw for _, gw in coverage.unchecked)}) have transfers but no "
+            f"recorded squad on one side to check them against (that gameweek, or the one "
+            f"before it, was not captured in detail), so those moves are set aside rather than "
+            f"measured unchecked.",
+        )
+    if coverage.unreconciled or coverage.unchecked:
+        lines.append(
+            "A manager with a gameweek set aside has no net: the hits are known and the gain is "
+            "not, so the two would not cover the same gameweeks.",
+        )
+    if coverage.unplaced_transfers:
+        lines.append(
+            f"{coverage.unplaced_transfers} transfer(s) name a player this season's list doesn't "
+            f"hold and are left out.",
+        )
+    if any(not m.firm for m in swaps.moves):
+        lines.append(
+            "A transfer is firm when FPL's record settles which player replaced which: no other "
+            "move in its position was confirmed with it. Moves confirmed together in one "
+            "position (every multi-move wildcard position) pair in the order FPL lists them, so "
+            "they count towards totals but never as a best or worst move.",
         )
     if coverage.uncoded_moves:
         lines.append(
@@ -731,6 +772,8 @@ def build_league_season(
     through_gameweek: int,
     *,
     swap_points: Mapping[int, Mapping[int, int]] | None = None,
+    classic_transfers: Mapping[int, ClassicTransferRead] | None = None,
+    transfers_unavailable: str | None = None,
 ) -> LeagueSeason:
     """Fold one partition's ledger into season-to-date measures.
 
@@ -743,6 +786,12 @@ def build_league_season(
     whether held or not (`CoreInsightsClient.get_gameweek_points`). A draft
     league's swap measures read it; None means it could not be had, and the
     swap measures say so rather than scoring anything as zero.
+
+    A classic league's swap measures also need each manager's transfer
+    history, keyed by manager key (`read_classic_transfers`); a manager missing
+    from it is named. `transfers_unavailable` is the sentence saying why none
+    could be read at all. Leaving both unset leaves a classic league without
+    swap measures.
     """
     is_draft = store.fpl_format == "draft"
     captured = [gw for gw in store.captured_gameweeks() if gw <= through_gameweek]
@@ -808,6 +857,7 @@ def build_league_season(
                 observed.setdefault(key, set()).add(gameweek)
 
         _fold_all_play(accumulators, scores)
+        swap_ledger.record_gameweek(gameweek, resolved)
 
         if is_draft:
             # An unknown row's claims are as unknown as one written before
@@ -819,7 +869,6 @@ def build_league_season(
             claims, uncoded = _contested_claims(gameweek, resolved, names)
             contested.extend(claims)
             unresolved_claims += uncoded
-            swap_ledger.record_gameweek(gameweek, resolved)
             for row in resolved.values():
                 if _has_squad(row):
                     uncoded_holdings += _fold_spells(
@@ -855,6 +904,28 @@ def build_league_season(
     ]
 
     swaps: LeagueSwaps | None = None
+    classic_swaps = not is_draft and (
+        classic_transfers is not None or transfers_unavailable is not None
+    )
+    if classic_swaps and managers:
+        if classic_transfers is None:
+            swap_ledger.transfers_unavailable = transfers_unavailable
+        else:
+            for key in sorted(names):
+                read = classic_transfers.get(key)
+                if read is None:
+                    swap_ledger.transfers_missing.append(key)
+                    continue
+                swap_ledger.add_classic_moves(
+                    key, read, start_gameweek=start_gameweek, through_gameweek=through_gameweek,
+                )
+        swaps = build_swaps(
+            swap_ledger, swap_points,
+            through_gameweek=through_gameweek, start_gameweek=start_gameweek, names=names,
+        )
+        managers = [
+            dataclasses.replace(m, swaps=swaps.by_manager.get(m.manager_key)) for m in managers
+        ]
     if is_draft and managers:
         drafts = held_draft_gameweeks(store.season, store.league_id)
         swaps = build_swaps(
