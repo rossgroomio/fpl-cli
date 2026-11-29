@@ -2081,7 +2081,8 @@ detail (which also means a free hit there could not be told from ordinary transf
 FPL's record settles which player replaced which: no other transfer in its position was
 confirmed with it (transfers confirmed together share a timestamp). Moves confirmed together in
 one position, which includes every multi-move wildcard position, pair in the order FPL lists
-them: they count towards totals but are never a best, worst or worst-regret move. Each move
+them: they count towards totals but are never a best, worst or worst-regret move. A manager
+with one firm measured move has it as their best and no worst, so it is not named twice. Each move
 carries its gameweek's hit (`week_hit`), and each manager's `net_total` takes every hit in the
 span off the total once. `hits` is every hit recorded in the span; `net_total` is `null` for a
 manager with a gameweek set aside, or a counted move in a gameweek with no recorded hit, because

@@ -175,7 +175,7 @@ class TestSweep:
         store = _season({1: BASE, 2: after, 3: free_hit, 4: after}, chips={3: "freehit"})
         codes = set(BASE) | {900, 901}
         read = read_classic_transfers(
-            [_row((105, 900, 2)), _row((106, 901, 3)), _row((901, 106, 4))], _lookup(codes),
+            [_row((105, 900, 2)), _row((106, 901, 3))], _lookup(codes),
         )
 
         result = build_league_season(

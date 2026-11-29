@@ -210,7 +210,8 @@ class TestPoints:
         assert summary.hit_rate == 0.0
         assert summary.total == -24
         assert summary.best is not None and summary.best.player_in.code == 900
-        assert summary.worst is not None and summary.worst.player_in.code == 900
+        # One firm measured move is named once, as best, not as worst too.
+        assert summary.worst is None
 
     def test_a_dataset_with_no_published_gameweek_leaves_every_figure_null(self):
         league = _League()
