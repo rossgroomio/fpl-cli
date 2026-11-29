@@ -443,7 +443,7 @@ class RecapManagerEntry(TypedDict):
     # How many more points the best legal XI from the same 15 would have
     # scored than the XI that counted, the doubled player held in place so
     # the multiplier is not silently reassigned (`best_xi_selection()` in
-    # `_league_recap_data.py`). Zero when no reselection beats the one that
+    # `services/best_xi.py`). Zero when no reselection beats the one that
     # played, however many points the bench scored -- the Biggest Bench
     # award ranks on this, never on `bench_points` (issue #350). Never
     # written to the ledger: it is derivable from `squad`.

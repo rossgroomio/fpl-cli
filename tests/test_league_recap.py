@@ -32,7 +32,6 @@ from fpl_cli.cli._league_recap_data import (
     _fetch_all_manager_data,
     _has_previous_gameweek,
     _reconcile_classic_headline_numbers,
-    best_xi_selection,
     collect_classic_recap_data,
     collect_draft_recap_data,
     collect_prior_seasons,
@@ -132,6 +131,7 @@ from fpl_cli.prompts.league_recap_checks import (
     restates_forfeit,
     split_recap_problems,
 )
+from fpl_cli.services.best_xi import BestXISelection, best_xi_selection
 from fpl_cli.services.league_history_fines import ManagerFineTally, SeasonFinesTally
 from fpl_cli.services.league_history_months import MonthAwards, MonthlyHonours, MonthTotal
 from fpl_cli.services.league_history_notes import (
@@ -5747,6 +5747,14 @@ class TestBestXISelection:
         pick = best_xi_selection(squad, captain_played=True)
         assert (pick.gain, pick.benched, pick.dropped) == (0, (), ())
         assert best_xi_selection([], captain_played=True).gain == 0
+
+    def test_the_old_private_path_still_names_the_same_objects(self):
+        # Moved to services/best_xi.py (#566). A caller outside the package
+        # imported it from the recap module, so that path keeps working.
+        from fpl_cli.cli import _league_recap_data as recap_data
+
+        assert recap_data.best_xi_selection is best_xi_selection
+        assert recap_data.BestXISelection is BestXISelection
 
 
 class TestCollectorBestXIGain:
