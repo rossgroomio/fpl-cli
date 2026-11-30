@@ -2014,7 +2014,8 @@ cannot be had. What it measures, per manager:
   gameweek. Only pairings where both managers have a measured score count, so the total is
   the pairings compared, not gameweeks times opponents.
 - **Points left on the bench (hindsight)** — the best valid eleven from the recorded fifteen,
-  any formation, minus what counted, with the armband left where it was. The same reselection
+  any formation, minus what counted, with the armband left where it was (classic; draft has
+  none). The same reselection
   `league-recap`'s Biggest Bench award ranks on (`fpl_cli.services.best_xi`), so the two never
   disagree. Bench Boost leaves nothing behind by construction.
 - **Keeper choice (hindsight)** — points from the keeper started against the one benched, in
@@ -2106,7 +2107,8 @@ redraft starts a fresh baseline):
   manager and listed in `skipped_gameweeks`, since fifteen against fourteen is not a fair
   fight.
 - **Points by draft round** — what each round's picks scored over the draft's measured
-  gameweeks, whoever held them (`points`), and the round's top scorer; the table sets beside
+  gameweeks in total, whether anyone held them or not (`points`, the table's "Points (total)"),
+  and the round's top scorer; the table sets beside
   it what the drafters' own picks scored while they held them (`held_points`, per round and
   per pick). A player the drafter dropped and later signed again counts both stints. A pick's
   `held_points` is `null`, and the round's with it, when the drafter has no recorded squad in a
