@@ -172,6 +172,9 @@ class DraftMeasures:
     # Recorded drafts that don't say which gameweek they came into force: they
     # can't end the draft before them, which then runs on across them.
     without_gameweek: int = 0
+    # FPL's list of the league's drafts could not be read, so a redraft nobody
+    # saved can't be told from none.
+    listing_unavailable: bool = False
 
 
 def best_eleven(players: Iterable[tuple[str, int]]) -> tuple[int, list[int]] | None:
@@ -253,6 +256,7 @@ def build_draft_measures(
     through_gameweek: int,
     names: Mapping[int, str],
     listed: Sequence[ListedDraft] | None = None,
+    listing_unavailable: bool = False,
 ) -> DraftMeasures:
     """Measure every recorded draft over the gameweeks it was in force.
 
@@ -263,7 +267,8 @@ def build_draft_measures(
     drafts the league details say were held (None when they could not be
     read): one with no saved snapshot is named, and still ends the draft before
     it, so a redraft nobody recorded doesn't leave the earlier window running
-    on across it.
+    on across it. `listing_unavailable` says that list could not be read, which
+    the measures then say rather than read as no unsaved redraft.
     """
     recorded = list(drafts)
     saved_ids = {d.draft_id for d in recorded}
@@ -383,9 +388,16 @@ def build_draft_measures(
             drafted.setdefault(key, []).append(element)
             squads = ledger.squads.get(key, {})
             held = [gw for gw in measured if element.code in squads.get(gw, frozenset())]
-            # A measured gameweek with no recorded squad for the drafter is
-            # unknown, not a gameweek he didn't hold the player.
-            held_known = all(gw in squads for gw in measured)
+            # A measured gameweek with no recorded squad for the drafter, or one
+            # short of fifteen identified players that doesn't name him (an
+            # unmatched player could be him), is unknown, not a gameweek he
+            # didn't hold the player.
+            held_known = all(
+                gw in squads and (
+                    element.code in squads[gw] or len(squads[gw]) >= SQUAD_SIZE
+                )
+                for gw in measured
+            )
             picks.append(DraftPickPoints(
                 draft_id=draft.draft_id, round=round_no, pick=pick_no,
                 manager_key=key, manager_name=names.get(key, ""),
@@ -492,6 +504,7 @@ def build_draft_measures(
         windows=windows, by_manager=by_manager, missing_rows=len(missing),
         drafts_recorded=bool(recorded),
         without_gameweek=sum(1 for d in drafts if d.gameweek is None),
+        listing_unavailable=listing_unavailable,
     )
 
 

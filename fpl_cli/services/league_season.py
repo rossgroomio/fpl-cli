@@ -800,6 +800,7 @@ def build_league_season(
     draft_elements: Mapping[int, DraftElement] | None = None,
     draft_elements_unavailable: bool = False,
     listed_drafts: Sequence[ListedDraft] | None = None,
+    listed_drafts_unavailable: bool = False,
 ) -> LeagueSeason:
     """Fold one partition's ledger into season-to-date measures.
 
@@ -825,7 +826,8 @@ def build_league_season(
     `draft_elements_unavailable` says it could not be read, in which case
     every draft is named as unmeasured. `listed_drafts` are the drafts the
     league details say were held, so one with no saved snapshot is named and
-    still ends the draft before it.
+    still ends the draft before it; `listed_drafts_unavailable` says the list
+    could not be read, which is then said rather than read as no such draft.
     """
     is_draft = store.fpl_format == "draft"
     captured = [gw for gw in store.captured_gameweeks() if gw <= through_gameweek]
@@ -980,7 +982,7 @@ def build_league_season(
             swap_ledger, swap_points, swaps.coverage.usable,
             recorded_drafts(store.season, store.league_id), draft_elements,
             start_gameweek=start_gameweek, through_gameweek=through_gameweek, names=names,
-            listed=listed_drafts,
+            listed=listed_drafts, listing_unavailable=listed_drafts_unavailable,
         )
         managers = [
             dataclasses.replace(m, draft_hold=draft.by_manager.get(m.manager_key))
@@ -1066,6 +1068,11 @@ def _draft_qualifiers(draft: DraftMeasures) -> list[str]:
         lines.append(
             "A draft with no recorded gameweek can't end the one before it, so that one is "
             "measured as if it ran to the latest gameweek, across any redraft the record hides.",
+        )
+    if draft.listing_unavailable and any(w.problem is None for w in draft.windows):
+        lines.append(
+            "FPL's list of this league's drafts could not be read, so a redraft nobody saved "
+            "can't be ruled out: a draft measured here may run across one.",
         )
     for w in draft.windows:
         if w.unplaced_picks:

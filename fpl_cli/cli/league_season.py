@@ -170,6 +170,7 @@ def league_season_command(
             draft_elements=draft_elements,
             draft_elements_unavailable=is_draft and bool(swap_gameweeks) and draft_elements is None,
             listed_drafts=listed_drafts,
+            listed_drafts_unavailable=is_draft and bool(swap_gameweeks) and listed_drafts is None,
         )
 
         if output_format == "json":

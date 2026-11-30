@@ -724,6 +724,25 @@ class TestAgainstTheDraft:
         assert second["draft_id"] == 8
         assert "no snapshot of its picks was saved" in second["problem"]
 
+    def test_an_unreadable_draft_listing_is_named_in_the_payload(
+        self, _no_points_fetch, _no_draft_elements_fetch, _no_listed_drafts_fetch,
+    ):
+        self._seed(_no_points_fetch, _no_draft_elements_fetch)
+        # The autouse stand-in returns None, as a failed league-details request does.
+        payload = _payload(_invoke(["--draft", "--format", "json"]))
+
+        assert any(
+            "list of this league's drafts could not be read" in q
+            for q in payload["metadata"]["qualifiers"]
+        )
+
+        _no_listed_drafts_fetch.return_value = []
+        payload = _payload(_invoke(["--draft", "--format", "json"]))
+
+        assert not any(
+            "list of this league's drafts" in q for q in payload["metadata"]["qualifiers"]
+        )
+
     def test_the_hindsight_note_is_said_once_in_the_table_and_kept_in_the_json(
         self, _no_points_fetch, _no_draft_elements_fetch,
     ):

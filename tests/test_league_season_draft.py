@@ -80,6 +80,7 @@ class _League:
         bad_weeks: frozenset[int] = frozenset(),
         squad_overrides: dict[tuple[int, int], list[int]] | None = None,
         listed: list[ListedDraft] | None = None,
+        listed_unavailable: bool = False,
     ):
         """Write the ledger and measure it.
 
@@ -138,6 +139,7 @@ class _League:
             draft_elements=_elements(self.codes) if elements == "all" else None,
             draft_elements_unavailable=elements is None,
             listed_drafts=listed,
+            listed_drafts_unavailable=listed_unavailable,
         )
 
 
@@ -460,6 +462,25 @@ class TestHeldPoints:
         assert all(r.held_points is None for r in window.rounds)
         assert serialize_draft_window(window)["picks"][0]["held_points"] is None
 
+    def test_a_short_squad_leaves_only_the_pick_it_may_hide_unknown(self):
+        league = _League()
+        _save_draft(1, 1, league.squads)
+
+        # GW2: one of Alice's players has no code, so her recorded squad is fourteen.
+        result = league.build(uncoded=frozenset({(2, 1, 105)}))
+
+        window = result.draft.windows[0]
+        alice = {p.code: p for p in window.picks if p.manager_key == 1}
+        # 105 is the one the ledger could not match: whether he was held in GW2 is unknown.
+        assert alice[105].held_points is None
+        assert alice[105].held_gameweeks == [1, 3, 4]
+        # Anyone else is named by that squad, so he was held and his points stand.
+        assert alice[100].held_gameweeks == [1, 2, 3, 4] and alice[100].held_points == 4
+        # Hold already skips the week; the round holding 105 has no held total.
+        assert next(r for r in window.rounds if r.round == 6).held_points is None
+        assert next(r for r in window.rounds if r.round == 1).held_points == 8
+        assert _hold(result).skipped == [2]
+
     def test_round_held_points_add_up_the_picks(self):
         league = _League()
         _save_draft(1, 1, league.squads)
@@ -569,3 +590,20 @@ class TestDraftsFplListsButNobodySaved:
         assert result.draft.drafts_recorded is False
         assert any("No draft is recorded" in q for q in result.qualifiers)
         assert result.draft.windows[0].problem is not None
+
+    def test_an_unreadable_listing_is_said_when_a_draft_is_measured(self):
+        league = _League()
+        _save_draft(1, 1, league.squads)
+
+        said = league.build(listed_unavailable=True)
+        quiet = league.build()
+
+        assert said.draft.listing_unavailable is True
+        assert any("list of this league's drafts could not be read" in q for q in said.qualifiers)
+        assert quiet.draft.listing_unavailable is False
+        assert not any("list of this league's drafts" in q for q in quiet.qualifiers)
+
+    def test_an_unreadable_listing_is_not_said_when_nothing_is_measured(self):
+        result = _League().build(listed_unavailable=True)
+
+        assert not any("list of this league's drafts" in q for q in result.qualifiers)
