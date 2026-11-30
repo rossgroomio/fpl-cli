@@ -350,12 +350,12 @@ class TestSwapValue:
 
         assert "Waiver and free-agent moves" in output
         assert "Target" in output
-        assert "(+0)" in output
+        assert "(+0:" in output
 
 
 
 class TestClassicSwapValue:
-    def _seed(self) -> None:
+    def _seed(self, chip: str | None = None) -> None:
         # Alice sells P105 (a MID) for Target before GW2 and takes a 4-point hit.
         store = _store()
         gw2 = [p for p in _squad(100) if p.code != 105]
@@ -363,7 +363,8 @@ class TestClassicSwapValue:
                                 contributed=True))
         store.append_rows(1, [_row(1, 1, "Alice", gross_points=40, transfer_cost=0,
                                    squad=_squad(100))])
-        store.append_rows(2, [_row(2, 1, "Alice", gross_points=40, transfer_cost=4, squad=gw2)])
+        store.append_rows(2, [_row(2, 1, "Alice", gross_points=40,
+                                   transfer_cost=0 if chip else 4, squad=gw2, active_chip=chip)])
 
     def _transfers(self, sold_element: int = 5):
         from fpl_cli.services.league_season_classic_moves import (
@@ -397,6 +398,44 @@ class TestClassicSwapValue:
         alice = payload["data"]["managers"][0]["swaps"]
         assert (alice["total"], alice["hits"], alice["net_total"]) == (-5, 4, -9)
         _no_transfers_fetch.assert_awaited_once_with({1: 1})
+
+    def test_best_carries_both_sides_of_its_gain_and_marks_a_wildcard_week(
+        self, _no_points_fetch, _no_transfers_fetch,
+    ):
+        self._seed(chip="wildcard")
+        points = {gw: _recorded_points(777) for gw in (1, 2)}
+        points[2][105] = 0
+        _no_points_fetch.return_value = points
+        _no_transfers_fetch.return_value = self._transfers()
+
+        payload = _payload(_invoke(["--format", "json"]))
+
+        assert payload["data"]["swaps"][0]["wildcard"] is True
+        best = payload["data"]["managers"][0]["swaps"]["best"]
+        assert (best["value"], best["in_points"], best["out_points"]) == (2, 2, 0)
+        assert best["wildcard"] is True
+        assert "(WC)" in _invoke().stdout
+
+    def test_an_ordinary_week_is_not_marked_a_wildcard(self, _no_points_fetch, _no_transfers_fetch):
+        self._seed()
+        _no_points_fetch.return_value = {gw: _recorded_points(777) for gw in (1, 2)}
+        _no_transfers_fetch.return_value = self._transfers()
+
+        payload = _payload(_invoke(["--format", "json"]))
+
+        assert payload["data"]["swaps"][0]["wildcard"] is False
+        assert "(WC)" not in _invoke().stdout
+
+    def test_the_measure_legends_print_with_the_tables(self, _no_points_fetch, _no_transfers_fetch):
+        self._seed()
+        _no_points_fetch.return_value = {gw: _recorded_points(777) for gw in (1, 2)}
+        _no_transfers_fetch.return_value = self._transfers()
+
+        result = _invoke()
+
+        stdout = " ".join(result.stdout.split())
+        assert "Gain: the incoming player's points" in stdout
+        assert "* hindsight" in stdout
 
     def test_a_set_aside_week_is_named_on_the_manager_and_the_table_still_shows(
         self, _no_points_fetch, _no_transfers_fetch,
@@ -569,3 +608,20 @@ class TestClassicTransferFetch:
     def test_an_unreadable_player_list_gives_none(self):
         for error in (PermissionError("cache is read-only"), ValueError("not json")):
             assert self._fetch(self._client({}, players_error=error), {1: 11}) is None
+
+
+def test_a_move_label_gives_the_gain_its_two_sides_and_a_wildcard_tag():
+    from fpl_cli.cli.league_season import _move_label
+    from fpl_cli.services.league_season_swaps import PlaceRegret, SwapMove, SwapPlayer
+
+    move = SwapMove(
+        manager_key=1, manager_name="Alice", gameweek=4, kind="transfer",
+        player_in=SwapPlayer(1, "Verbruggen", "BHA"), player_out=SwapPlayer(2, "Martinez", "AVL"),
+        passed_through=[], gameweeks=[4, 5], skipped_gameweeks=[], still_held=True,
+        in_points=50, out_points=16, value=34,
+        regret=PlaceRegret(gameweeks=[], released_points=None, place_points=None, value=None,
+                           followed=[], place_lost_at=None),
+        wildcard=True,
+    )
+
+    assert _move_label(move) == "Verbruggen for Martinez GW4 (+34: 50 v 16) (WC)"

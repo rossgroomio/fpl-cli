@@ -726,8 +726,9 @@ def _swap_qualifiers(swaps: LeagueSwaps) -> list[str]:
         lines.append(
             "A transfer is firm when FPL's record settles which player replaced which: no other "
             "move in its position was confirmed with it. Moves confirmed together in one "
-            "position (every multi-move wildcard position) pair in the order FPL lists them, so "
-            "they count towards totals but never as a best or worst move.",
+            "position pair in the order FPL lists them, so they count towards totals but never "
+            "as a best or worst move. A wildcard confirmed in more than one sitting can still "
+            "have firm moves, and a best or worst move made in a wildcard week is marked (WC).",
         )
     if coverage.uncoded_moves:
         lines.append(

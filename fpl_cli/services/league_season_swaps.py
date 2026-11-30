@@ -113,6 +113,10 @@ class SwapMove:
     firm: bool = True
     group_size: int = 1
     week_hit: int | None = None
+    # Classic only: the move was made in a gameweek the manager played a
+    # wildcard. It can still be firm, when it was confirmed apart from the
+    # rest of the week's transfers in its position.
+    wildcard: bool = False
 
 
 @dataclass(frozen=True)
@@ -238,6 +242,7 @@ class SwapLedger:
     # set aside.
     hits: dict[int, dict[int, int]] = field(default_factory=dict)
     free_hits: dict[int, set[int]] = field(default_factory=dict)
+    wildcards: dict[int, set[int]] = field(default_factory=dict)
     unreconciled: list[tuple[int, int]] = field(default_factory=list)
     unchecked: list[tuple[int, int]] = field(default_factory=list)
     transfers_missing: list[int] = field(default_factory=list)
@@ -253,6 +258,8 @@ class SwapLedger:
                 self.hits.setdefault(key, {})[gameweek] = row.transfer_cost
             if row.active_chip == "freehit":
                 self.free_hits.setdefault(key, set()).add(gameweek)
+            elif row.active_chip == "wildcard":
+                self.wildcards.setdefault(key, set()).add(gameweek)
             if row.squad:
                 if row.active_chip != "freehit":
                     self.squads.setdefault(key, {})[gameweek] = frozenset(
@@ -632,6 +639,7 @@ def build_swaps(
                 ledger.hits.get(move.manager_key, {}).get(move.gameweek)
                 if ledger.hits.get(move.manager_key) is not None else None
             ),
+            wildcard=move.gameweek in ledger.wildcards.get(move.manager_key, set()),
         ))
 
     set_aside: dict[int, set[int]] = {}
@@ -736,6 +744,11 @@ def _move_ref(move: SwapMove | None, value: int | None) -> dict[str, object] | N
         "player_in": _player(move.player_in),
         "player_out": _player(move.player_out),
         "value": value,
+        # The two sides of the gain, so a best move that is mostly the sold
+        # player blanking reads as that.
+        "in_points": move.in_points,
+        "out_points": move.out_points,
+        "wildcard": move.wildcard,
     }
 
 
@@ -779,6 +792,7 @@ def serialize_swap_move(move: SwapMove) -> dict[str, object]:
         "firm": move.firm,
         "group_size": move.group_size,
         "week_hit": move.week_hit,
+        "wildcard": move.wildcard,
         "in_points": move.in_points,
         "out_points": move.out_points,
         "value": move.value,

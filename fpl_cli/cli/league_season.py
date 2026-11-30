@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
     from fpl_cli.services.league_season import LeagueSeason
     from fpl_cli.services.league_season_classic_moves import ClassicTransferRead
+    from fpl_cli.services.league_season_swaps import SwapMove
 
 logger = logging.getLogger(__name__)
 
@@ -371,7 +372,7 @@ def _render(result: LeagueSeason) -> None:
             f"{p.low_return_starts} of {p.starts}" if p.starts else "-",
         )
     console.print(squads)
-    error_console.print(
+    console.print(
         "[dim]* hindsight: the best valid eleven from the squad held, armband left where it "
         "was, and whether the benched keeper went on to outscore the one started[/dim]",
     )
@@ -425,9 +426,17 @@ def _num(value: float | None) -> str:
     return "-" if value is None else f"{value:.1f}"
 
 
-def _move_label(name_in: str, name_out: str, gameweek: int, value: int | None) -> str:
-    signed = "?" if value is None else f"{value:+d}"
-    return f"{name_in} for {name_out} GW{gameweek} ({signed})"
+def _move_label(move: SwapMove) -> str:
+    signed = "?" if move.value is None else f"{move.value:+d}"
+    sides = (
+        f": {move.in_points} v {move.out_points}"
+        if move.in_points is not None and move.out_points is not None else ""
+    )
+    wildcard = " (WC)" if move.wildcard else ""
+    return (
+        f"{move.player_in.name} for {move.player_out.name} GW{move.gameweek} "
+        f"({signed}{sides}){wildcard}"
+    )
 
 
 def _render_swaps(result: LeagueSeason) -> None:
@@ -463,13 +472,8 @@ def _render_swaps(result: LeagueSeason) -> None:
             ]
         row += [
             "-" if sw.hit_rate is None else f"{sw.hit_rate:.0%}",
-            "-" if sw.best is None else rich_escape(_move_label(
-                sw.best.player_in.name, sw.best.player_out.name, sw.best.gameweek, sw.best.value,
-            )),
-            "-" if sw.worst is None else rich_escape(_move_label(
-                sw.worst.player_in.name, sw.worst.player_out.name, sw.worst.gameweek,
-                sw.worst.value,
-            )),
+            "-" if sw.best is None else rich_escape(_move_label(sw.best)),
+            "-" if sw.worst is None else rich_escape(_move_label(sw.worst)),
             "-" if sw.regret_total is None else f"{sw.regret_total:+d}",
         ]
         table.add_row(*row)
@@ -478,9 +482,15 @@ def _render_swaps(result: LeagueSeason) -> None:
     firm_note = (
         " Best and worst are drawn from firm pairings only." if classic else ""
     )
-    error_console.print(
+    wildcard_note = " (WC): made in a wildcard week." if any(
+        m.swaps is not None and any(x is not None and x.wildcard for x in (m.swaps.best, m.swaps.worst))
+        for m in result.managers
+    ) else ""
+    # The legend is part of reading the table, so it goes where the table does.
+    console.print(
         "[dim]Gain: the incoming player's points while he stayed, minus the outgoing player's "
-        f"over the same gameweeks.{hits_note}{firm_note} * Regret: what the players let go "
+        f"over the same gameweeks; best and worst show the two (in v out).{hits_note}"
+        f"{firm_note}{wildcard_note} * Regret: what the players let go "
         "have scored since, minus what their squad places produced, counted once per squad "
         "place; positive means keeping them would have done better.[/dim]",
     )
