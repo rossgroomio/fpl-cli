@@ -638,9 +638,8 @@ def test_a_move_label_gives_the_gain_its_two_sides_and_a_wildcard_tag():
 
 
 class TestAgainstTheDraft:
-    def test_the_payload_and_table_carry_the_draft_measures(
-        self, _no_points_fetch, _no_draft_elements_fetch,
-    ):
+    @staticmethod
+    def _seed(_no_points_fetch, _no_draft_elements_fetch, *, points: bool = True) -> None:
         import json as _json
 
         from fpl_cli.services.league_history_drafts import draft_snapshot_path
@@ -660,13 +659,20 @@ class TestAgainstTheDraft:
             ],
             "league_draft": {"id": 7, "event": 1},
         }))
-        _no_points_fetch.return_value = {gw: _recorded_points() for gw in (1, 2)}
+        _no_points_fetch.return_value = (
+            {gw: _recorded_points() for gw in (1, 2)} if points else None
+        )
         # Draft element ids differ from the codes, as the draft game numbers its own.
         _no_draft_elements_fetch.return_value = {
             9000 + i: DraftElement(code=100 + i, name=f"P{100 + i}", team="ARS",
                                    position=_POSITIONS[i])
             for i in range(15)
         }
+
+    def test_the_payload_and_table_carry_the_draft_measures(
+        self, _no_points_fetch, _no_draft_elements_fetch,
+    ):
+        self._seed(_no_points_fetch, _no_draft_elements_fetch)
 
         payload = _payload(_invoke(["--draft", "--format", "json"]))
 
@@ -676,7 +682,26 @@ class TestAgainstTheDraft:
         draft = payload["data"]["drafts"][0]
         assert (draft["first_gameweek"], draft["problem"]) == (1, None)
         assert draft["picks"][0]["player"]["code"] == 100
-        assert _invoke(["--draft"]).stdout.count("Points by draft round") == 1
+        # Both figures a round's points can mean, so the table can say which is which.
+        assert draft["rounds"][0]["held_points"] == draft["rounds"][0]["points"]
+        assert draft["picks"][0]["held_points"] == draft["picks"][0]["points"]
+        out = _invoke(["--draft"]).stdout
+        assert out.count("Points by draft round") == 1
+        assert "whoever" in out and "drafter" in out
+
+    def test_a_draft_whose_points_could_not_be_fetched_prints_no_round_table(
+        self, _no_points_fetch, _no_draft_elements_fetch,
+    ):
+        self._seed(_no_points_fetch, _no_draft_elements_fetch, points=False)
+
+        result = _invoke(["--draft"])
+        payload = _payload(_invoke(["--draft", "--format", "json"]))
+
+        assert "Points by draft round" not in result.stdout
+        draft = payload["data"]["drafts"][0]
+        assert draft["problem"] == "the player points could not be fetched"
+        assert draft["rounds"] == [] and draft["picks"] == []
+        assert any("isn't measured" in q for q in payload["metadata"]["qualifiers"])
 
     def test_a_classic_league_has_no_draft_measures(self):
         store = _store()

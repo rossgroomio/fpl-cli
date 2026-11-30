@@ -1048,6 +1048,11 @@ def _draft_qualifiers(draft: DraftMeasures) -> list[str]:
             f" (GW{w.first_gameweek}-GW{w.last_gameweek})" if w.first_gameweek is not None else ""
         )
         lines.append(f"The draft{span} isn't measured: {w.problem}.")
+    if draft.without_gameweek and any(w.problem is None for w in draft.windows):
+        lines.append(
+            "A draft with no recorded gameweek can't end the one before it, so that one is "
+            "measured as if it ran to the latest gameweek, across any redraft the record hides.",
+        )
     for w in draft.windows:
         if w.unplaced_picks:
             lines.append(

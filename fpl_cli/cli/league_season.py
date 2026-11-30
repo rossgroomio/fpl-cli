@@ -522,18 +522,24 @@ def _render_draft(result: LeagueSeason) -> None:
         if w.problem is not None:
             continue
         span = f"GW{w.first_gameweek}-GW{w.last_gameweek}"
-        rounds = Table(title=f"Points by draft round ({span})", show_header=True,
+        # Say which gameweeks the figures leave out, so a window with a week
+        # set aside doesn't read as a full one.
+        left_out = f"; {format_gameweek_list(w.skipped)} left out" if w.skipped else ""
+        rounds = Table(title=f"Points by draft round ({span}{left_out})", show_header=True,
                        header_style="bold")
         rounds.add_column("Round", justify="right")
-        rounds.add_column("Points", justify="right")
+        rounds.add_column("Points (whoever held)", justify="right")
+        rounds.add_column("Points (drafter held)", justify="right")
         rounds.add_column("Best pick")
         for r in w.rounds:
             best = r.best
             rounds.add_row(
                 str(r.round),
                 str(r.points),
+                "-" if r.held_points is None else str(r.held_points),
                 "-" if best is None else rich_escape(
-                    f"{best.name} ({best.manager_name}) {best.points}",
+                    f"{best.name} ({best.manager_name}) {best.points}"
+                    + ("" if best.held_points is None else f" ({best.held_points} held)"),
                 ),
             )
         console.print(rounds)

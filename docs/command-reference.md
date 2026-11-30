@@ -2101,21 +2101,34 @@ redraft starts a fresh baseline):
   manager drafted against the best valid eleven from the squad they held, both on the same
   points, summed over the gameweeks measured. `difference` is held minus drafted: positive
   means the squad built since the draft did better. A manager missing a pick (one naming a
-  player or entry that can't be placed) has none for that draft.
+  player or entry that can't be placed) has none for that draft, and a gameweek whose recorded
+  squad is short of fifteen identified players (one with no `code`) is skipped for that
+  manager and listed in `skipped_gameweeks`, since fifteen against fourteen is not a fair
+  fight.
 - **Points by draft round** — what each round's picks scored over the draft's measured
-  gameweeks, whoever held them, and the round's top scorer. Each pick also carries
-  `held_points`, what he scored in the gameweeks his drafting manager still held him.
+  gameweeks, whoever held them (`points`), and the round's top scorer; the table sets beside
+  it what the drafters' own picks scored while they held them (`held_points`, per round and
+  per pick). A player the drafter dropped and later signed again counts both stints. A pick's
+  `held_points` is `null`, and the round's with it, when the drafter has no recorded squad in a
+  measured gameweek: whether he held the player then is unknown, not "no".
 - **Best undrafted eleven** — the best valid eleven, on points summed over the draft's
-  window, from every player nobody drafted.
+  window, from every player nobody drafted. A player named in any pick counts as drafted, even
+  when his manager can't be placed.
 
 The picks come from the draft snapshots `league-recap --draft` saves while FPL serves them,
 read through the draft game's player list (one request) to each player's `code`, and the
 points are the swap measures' (only gameweeks they accepted). Positions are the draft game's
-current ones. A draft whose picks were lost before any was saved, whose snapshot doesn't say
-its gameweek, or whose player list can't be fetched is named and left out, and a league with no
-draft recorded says so. A drafted or held player with no row in a measured gameweek's points
-file wasn't in FPL's list that week and counts as 0; those player-gameweeks are counted in a
-qualifier.
+current ones. A draft is named and left out, never printed as zeros, when its picks were lost
+before any was saved, its snapshot doesn't say its gameweek, the player list can't be
+fetched, no gameweek in its window has usable points, none of its picks can be placed, or most
+of its picks are in none of the squads recorded when it came into force (the ids are being
+read against the wrong player list, such as a new season's; checked only where the ledger
+holds the draft's own first gameweek). Two drafts that came into force in the same gameweek
+are one draft's redo of the other, so only the later one is measured. A draft with no recorded
+gameweek can't end the one before it, which is then measured as if it ran to the latest
+gameweek. A league with no draft recorded says so. A drafted or held player with no row in a
+measured gameweek's points file wasn't in FPL's list that week and counts as 0; those
+player-gameweeks are counted in a qualifier.
 
 **A gameweek that could not be measured is named, never scored as zero.** Every measure
 carries the gameweeks it covers, and gameweeks never captured, unreadable, reaching nobody,
@@ -2155,9 +2168,10 @@ set aside. For draft, each manager also carries `draft_hold` (`gameweeks`, `skip
 `drafted_points`, `held_points`, `difference`; `null` figures where nothing was measured), and
 `data.drafts[]` has one entry per recorded draft (`null` for classic) with `draft_id`,
 `first_gameweek`, `last_gameweek`, `gameweeks`, `skipped_gameweeks`, `problem` (why it wasn't
-measured, else `null`), `rounds[]` (`round`, `picks`, `points`, `best`), `picks[]` (`round`,
+measured, else `null`), `rounds[]` (`round`, `picks`, `points`, `held_points`, `best`), `picks[]` (`round`,
 `pick`, `manager_key`, `manager_name`, `player` with `code`, `name`, `team` and `position`,
-`points`, `held_gameweeks`, `held_points`), `undrafted_xi[]`, `undrafted_points` and
+`points`, `held_gameweeks`, `held_points`, `null` where the drafter had no recorded squad in a
+measured gameweek), `undrafted_xi[]`, `undrafted_points` and
 `unplaced_picks`. `metadata` carries `season`, `fpl_format`, `league_id`, `gameweek` (the through
 point), `start_gameweek`, `manager_count`, `score_basis`, `hindsight_measures`, `gaps`
 (`uncaptured`, `unreadable`, `unreached`, `coarse`, `claims_unrecorded`), `swap_points`

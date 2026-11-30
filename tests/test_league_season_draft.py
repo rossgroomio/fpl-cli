@@ -68,7 +68,24 @@ class _League:
     def pts(self, gw: int, code: int) -> int:
         return self.table.get((gw, code), 1)
 
-    def build(self, *, elements: str | None = "all", points: str | None = "all"):
+    def build(
+        self,
+        *,
+        elements: str | None = "all",
+        points: str | None = "all",
+        coarse: frozenset[tuple[int, int]] = frozenset(),
+        uncoded: frozenset[tuple[int, int, int]] = frozenset(),
+        unmapped: frozenset[int] = frozenset(),
+        bad_weeks: frozenset[int] = frozenset(),
+        squad_overrides: dict[tuple[int, int], list[int]] | None = None,
+    ):
+        """Write the ledger and measure it.
+
+        `coarse` is `(gameweek, manager)` rows with no recorded squad; `uncoded` is
+        `(gameweek, manager, code)` squad players the ledger could not match to a code;
+        `unmapped` is managers whose rows carry no entry id; `bad_weeks` are
+        gameweeks whose points file disagrees with the ledger.
+        """
         squads = {k: list(v) for k, v in self.squads.items()}
         for gw in self.gameweeks:
             if self.redraft and gw == self.redraft[0]:
@@ -84,18 +101,34 @@ class _League:
                         player_out=f"P{code_out}", player_out_team="ARS",
                         player_out_code=code_out, kind="w",
                     ))
+                held = (squad_overrides or {}).get((gw, key), squads[key])
+                entry_id = None if key in unmapped else ENTRY[key]
+                if (gw, key) in coarse:
+                    rows.append(make_history_row(
+                        fpl_format="draft", gameweek=gw, manager_key=key, manager_name=f"M{key}",
+                        entry_id=entry_id, gross_points=40, tier="coarse", squad=[],
+                        transactions=[], lost_claims=[],
+                    ))
+                    continue
                 rows.append(make_history_row(
                     fpl_format="draft", gameweek=gw, manager_key=key, manager_name=f"M{key}",
-                    entry_id=ENTRY[key], gross_points=40, transactions=txns, lost_claims=[],
+                    entry_id=entry_id, gross_points=40, transactions=txns, lost_claims=[],
                     squad=[
-                        LedgerPlayer(name=f"P{c}", team="ARS", position=_position(c), code=c,
-                                     points=self.pts(gw, c), contributed=slot < 11)
-                        for slot, c in enumerate(squads[key])
+                        LedgerPlayer(
+                            name=f"P{c}", team="ARS", position=_position(c),
+                            code=None if (gw, key, c) in uncoded else c,
+                            unmatched=(gw, key, c) in uncoded,
+                            points=self.pts(gw, c), contributed=slot < 11,
+                        )
+                        for slot, c in enumerate(held)
                     ],
                 ))
             self.store.append_rows(gw, rows)
         swap_points = (
-            {gw: {c: self.pts(gw, c) for c in self.codes} for gw in self.gameweeks}
+            {
+                gw: {c: (99 if gw in bad_weeks else self.pts(gw, c)) for c in self.codes}
+                for gw in self.gameweeks
+            }
             if points == "all" else None
         )
         return build_league_season(
@@ -196,7 +229,13 @@ class TestDraftAndHold:
         result = league.build(points=None)
 
         assert _hold(result).difference is None
-        assert result.draft.windows[0].undrafted_points is None
+        window = result.draft.windows[0]
+        assert window.undrafted_points is None
+        # The round table is as unmeasured as the rest: no rounds of zeros.
+        assert window.problem == "the player points could not be fetched"
+        assert window.rounds == [] and window.picks == []
+        assert any("isn't measured: the player points could not be fetched" in q
+                   for q in result.qualifiers)
 
     def test_the_manager_payload_carries_draft_hold(self):
         league = _League()
@@ -263,3 +302,211 @@ class TestRoundsAndUndrafted:
         assert _hold(result, 1).difference is None
         assert _hold(result, 2).difference == 0
         assert serialize_draft_window(window)["unplaced_picks"] == 1
+
+
+class TestWindowsThatCannotBeMeasured:
+    def test_a_window_with_no_usable_gameweek_is_named_not_printed_as_zeros(self):
+        league = _League()
+        _save_draft(1, 1, league.squads)
+        new = {1: [*range(100, 105), *range(905, 915)], 2: list(range(200, 215))}
+        _save_draft(2, 4, new)
+        league.redraft = (4, new)
+
+        # GW4, the redraft's only gameweek, is the one whose file disagrees.
+        result = league.build(bad_weeks=frozenset({4}))
+
+        first, second = result.draft.windows
+        assert first.problem is None and first.gameweeks == [1, 2, 3]
+        assert (second.first_gameweek, second.last_gameweek) == (4, 4)
+        assert second.problem == "none of its gameweeks has points that can be used"
+        assert second.rounds == [] and second.picks == [] and second.skipped == [4]
+        assert any("GW4-GW4) isn't measured" in q for q in result.qualifiers)
+
+    def test_a_week_set_aside_leaves_every_figure_over_the_same_weeks(self):
+        league = _League()
+        _save_draft(1, 1, league.squads)
+
+        result = league.build(bad_weeks=frozenset({2}))
+
+        window = result.draft.windows[0]
+        assert window.gameweeks == [1, 3, 4] and window.skipped == [2]
+        # Three measured weeks of 1 point each, everywhere.
+        assert all(r.points == 3 * r.picks for r in window.rounds)
+        assert all(p.points == 3 and p.held_gameweeks == [1, 3, 4] for p in window.picks)
+        assert _hold(result).gameweeks == [1, 3, 4]
+        assert _hold(result).skipped == [2]
+        assert _hold(result).drafted_points == _hold(result).held_points == 33
+
+    def test_a_draft_none_of_whose_picks_can_be_placed_is_named(self):
+        league = _League()
+        _save_draft(1, 1, league.squads)
+
+        result = league.build(unmapped=frozenset({1, 2}))
+
+        window = result.draft.windows[0]
+        assert window.problem == "none of its picks could be placed on a manager and a player"
+        assert window.unplaced_picks == 30
+        assert window.undrafted_xi == []
+
+    def test_a_draft_that_started_before_the_ledger_is_not_second_guessed(self):
+        # The picks are what the managers drafted a month before the ledger began, so
+        # most are long gone from the squads it recorded: not a sign of the wrong list.
+        league = _League()
+        league.gameweeks = range(3, 5)
+        league.squads = {1: list(range(900, 915)), 2: list(range(200, 215))}
+        _save_draft(1, 1, {1: list(range(100, 115)), 2: list(range(200, 215))})
+
+        window = league.build().draft.windows[0]
+
+        assert window.problem is None
+        assert window.first_gameweek == 3
+
+
+class TestPicksReadAgainstTheWrongPlayers:
+    def test_picks_most_of_which_are_in_no_recorded_squad_are_not_measured(self):
+        league = _League()
+        league.codes |= set(range(300, 330))
+        # Saved picks naming players neither manager went on to hold: what the right
+        # ids read through another season's player list would look like.
+        _save_draft(1, 1, {1: list(range(300, 315)), 2: list(range(315, 330))})
+
+        result = league.build()
+
+        window = result.draft.windows[0]
+        assert window.problem is not None
+        assert "0 of its 30 checkable picks are in the squads recorded" in window.problem
+        assert window.picks == [] and window.undrafted_xi == []
+        assert _hold(result).difference is None
+
+    def test_a_few_picks_moved_on_before_the_gameweek_do_not_trip_it(self):
+        league = _League()
+        league.codes |= set(range(300, 330))
+        picks = {1: [*range(300, 303), *range(103, 115)], 2: list(range(200, 215))}
+        _save_draft(1, 1, picks)
+
+        result = league.build()
+
+        # 27 of the 30 picks are in the squads recorded in GW1.
+        assert result.draft.windows[0].problem is None
+
+
+class TestWhatGoesIntoTheHold:
+    def test_a_held_squad_short_of_fifteen_is_skipped_not_scored_short(self):
+        league = _League(gameweeks=3)
+        _save_draft(1, 1, league.squads)
+        # Alice's code-bearing squad is a player short in GW2 only; he scores 10 a week,
+        # so dropping him from the held side would read as a loss of 10 for a manager
+        # who never moved.
+        league.table.update({(gw, 101): 10 for gw in (1, 2, 3)})
+
+        result = league.build(uncoded=frozenset({(2, 1, 101)}))
+
+        hold = _hold(result)
+        assert hold.gameweeks == [1, 3] and hold.skipped == [2]
+        assert hold.difference == 0
+        # Bob's squad is whole in every week.
+        assert _hold(result, 2).gameweeks == [1, 2, 3]
+
+    def test_the_unplaced_threshold_is_a_full_squad_not_the_fullest_manager(self):
+        league = _League(gameweeks=3)
+        _save_draft(1, 1, league.squads)
+        path = draft_snapshot_path(SEASON, LEAGUE, 1)
+        body = json.loads(path.read_text())
+        seen: set[int] = set()
+        for row in body["choices"]:
+            if row["entry"] not in seen:
+                seen.add(row["entry"])
+                row["element"] = 1  # one unknown player each: fourteen left to both
+        path.write_text(json.dumps(body))
+
+        result = league.build()
+
+        assert result.draft.windows[0].unplaced_picks == 2
+        assert _hold(result, 1).difference is None
+        assert _hold(result, 2).difference is None
+
+    def test_unplaceable_managers_picks_are_still_drafted_players(self):
+        league = _League(gameweeks=3)
+        _save_draft(1, 1, league.squads)
+        league.table.update({(gw, c): 20 for gw in (1, 2, 3) for c in range(200, 215)})
+
+        # Bob's rows carry no entry id, so his fifteen picks can't be placed on him.
+        result = league.build(unmapped=frozenset({2}))
+
+        window = result.draft.windows[0]
+        assert window.unplaced_picks == 15
+        # Nobody drafted by Bob is "undrafted" just because he can't be placed.
+        assert not {p.code for p in window.undrafted_xi} & set(range(200, 215))
+        assert window.undrafted_points < 100
+
+
+class TestHeldPoints:
+    def test_held_points_are_unknown_when_the_drafter_has_no_recorded_squad(self):
+        league = _League()
+        _save_draft(1, 1, league.squads)
+
+        # Alice never moved, but GW2 is a coarse row with no squad for her.
+        result = league.build(coarse=frozenset({(2, 1)}))
+
+        window = result.draft.windows[0]
+        alice = [p for p in window.picks if p.manager_key == 1]
+        bob = [p for p in window.picks if p.manager_key == 2]
+        assert all(p.held_points is None and p.held_gameweeks == [1, 3, 4] for p in alice)
+        assert all(p.held_points == 4 for p in bob)
+        # A round holds one pick of each, so none of them has a total.
+        assert all(r.held_points is None for r in window.rounds)
+        assert serialize_draft_window(window)["picks"][0]["held_points"] is None
+
+    def test_round_held_points_add_up_the_picks(self):
+        league = _League()
+        _save_draft(1, 1, league.squads)
+        league.moves[3, 1] = (900, 105)
+
+        window = league.build().draft.windows[0]
+
+        round6 = next(r for r in window.rounds if r.round == 6)
+        # Alice's sixth pick (105) was dropped after GW2: 2 held of 4 scored. Bob's: 4 of 4.
+        assert round6.points == 8 and round6.held_points == 6
+
+    def test_a_pick_signed_again_counts_both_stints(self):
+        league = _League(gameweeks=6)
+        _save_draft(1, 1, league.squads)
+        swapped = [900 if c == 105 else c for c in league.squads[1]]
+
+        result = league.build(squad_overrides={(3, 1): swapped, (4, 1): swapped})
+
+        pick = next(p for p in result.draft.windows[0].picks if p.code == 105)
+        assert pick.held_gameweeks == [1, 2, 5, 6]
+        assert pick.held_points == 4
+
+
+class TestRedraftsAndRecords:
+    def test_two_drafts_from_the_same_gameweek_measure_the_later_one_once(self):
+        league = _League()
+        _save_draft(1, 1, league.squads)
+        _save_draft(2, 1, league.squads)
+
+        result = league.build()
+
+        measured, superseded = result.draft.windows
+        assert measured.draft_id == 2 and measured.problem is None
+        assert superseded.draft_id == 1
+        assert superseded.problem is not None and "draft 2 came into force" in superseded.problem
+        hold = _hold(result)
+        assert hold.gameweeks == [1, 2, 3, 4]
+        assert hold.drafted_points == hold.held_points == 11 * 4
+
+    def test_a_draft_with_no_gameweek_warns_the_one_before_it_runs_on(self):
+        league = _League(gameweeks=6)
+        _save_draft(1, 1, league.squads)
+        _save_draft(2, 4, league.squads)
+        path = draft_snapshot_path(SEASON, LEAGUE, 2)
+        body = json.loads(path.read_text())
+        body.pop("league_draft")
+        path.write_text(json.dumps(body))
+
+        result = league.build()
+
+        assert result.draft.without_gameweek == 1
+        assert any("can't end the one before it" in q for q in result.qualifiers)
+        assert [w.last_gameweek for w in result.draft.windows if w.problem is None] == [6]
