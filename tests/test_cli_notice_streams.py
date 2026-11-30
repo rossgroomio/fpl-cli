@@ -80,6 +80,19 @@ ALLOWED_ON_STDOUT: dict[tuple[str, str], str] = {
         "[dim]None - GW1 squads are bought pre-season, so there is nothing to review here[/dim]",
     ): "the ## Transfers section's answer for GW1",
     ("_review_classic.py", "[dim]...and {nearby_omitted} more within 25[/dim]"): "the tail of the Nearby Rivals listing",
+    (
+        "league_season.py",
+        "[dim]* hindsight: the best valid eleven from the squad held, armband left where it was, "
+        "and whether the benched keeper went on to outscore the one started[/dim]",
+    ): "the legend for the Squads table's starred columns",
+    (
+        "league_season.py",
+        "[dim]Gain: the incoming player's points while he stayed, minus the outgoing player's over "
+        "the same gameweeks; best and worst show the two (in v out).{hits_note}{firm_note}"
+        "{wildcard_note} * Regret: what the players let go have scored since, minus what their "
+        "squad places produced, counted once per squad place; positive means keeping them would "
+        "have done better.[/dim]",
+    ): "the legend for the swap table's columns",
     # Not content: the one save confirmation #394 left on stdout, because the
     # question is wider than this command. `preview`, `league-recap`, `ratings`
     # and `sell-prices` print theirs on stdout too, and #387 asked for one

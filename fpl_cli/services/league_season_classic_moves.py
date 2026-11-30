@@ -17,9 +17,12 @@ way the draft side contracts a chain (#522):
   several moves in one position together. Transfers confirmed together share
   a timestamp to within a fraction of a second, so a step is firm when no
   other transfer in its position was confirmed with it, and a collapsed move
-  is firm when every step in it was. Every multi-move wildcard position is
-  unfirm by this rule, which is the point: re-pairing those players can
-  move a manager's summed value by tens of points.
+  is firm when every step in it was. Firmness is per confirmation, not per
+  week: a wildcard confirmed in one sitting leaves every multi-move position
+  unfirm, which is the point, as re-pairing those players can move a
+  manager's summed value by tens of points; one confirmed over several
+  sittings has a firm move wherever a sitting held the only transfer in its
+  position.
 
 Every collapsed gameweek is reconciled against the change between the
 recorded squads, position for position, before its moves are used: one whose

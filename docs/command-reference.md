@@ -2079,9 +2079,14 @@ side to check them against, because that gameweek or the one before it was never
 detail (which also means a free hit there could not be told from ordinary transfers). A manager's
 `set_aside` lists their gameweeks set aside. A move is **firm** when
 FPL's record settles which player replaced which: no other transfer in its position was
-confirmed with it (transfers confirmed together share a timestamp). Moves confirmed together in
-one position, which includes every multi-move wildcard position, pair in the order FPL lists
-them: they count towards totals but are never a best, worst or worst-regret move. A manager
+confirmed with it (transfers confirmed together share a timestamp). Firmness is per
+confirmation, not per gameweek: moves confirmed together in one position pair in the order FPL
+lists them, so they count towards totals but are never a best, worst or worst-regret move, while
+a wildcard confirmed over several sittings has a firm move wherever a sitting held the only
+transfer in its position. Each move says whether it was made in a wildcard week (`wildcard`), and
+a best or worst move made in one is marked `(WC)` in the table. Best, worst and worst regret
+carry `in_points` and `out_points` beside `value`, and the table shows them, so a move whose gain
+is mostly the sold player blanking reads as that. A manager
 with one firm measured move has it as their best and no worst, so it is not named twice. Each move
 carries its gameweek's hit (`week_hit`), and each manager's `net_total` takes every hit in the
 span off the total once. `hits` is every hit recorded in the span; `net_total` is `null` for a
