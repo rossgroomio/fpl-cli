@@ -10,6 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 from fpl_cli.cli.league_season import _fetch_classic_transfers as _real_fetch_classic_transfers
+from fpl_cli.cli.league_season import _fetch_draft_elements as _real_fetch_draft_elements
 from fpl_cli.cli.league_season import _fetch_swap_points as _real_fetch_swap_points
 from fpl_cli.cli.league_season import league_season_command
 from fpl_cli.models.league_history import LedgerLostClaim, LedgerPlayer, LedgerTransaction
@@ -50,6 +51,15 @@ def _no_transfers_fetch():
     """Classic swap measures fetch FPL's transfer history; no test reaches the network."""
     with patch(
         "fpl_cli.cli.league_season._fetch_classic_transfers", new=AsyncMock(return_value=None),
+    ) as fetch:
+        yield fetch
+
+
+@pytest.fixture(autouse=True)
+def _no_draft_elements_fetch():
+    """The measures against the draft fetch the draft game's player list; no test reaches it."""
+    with patch(
+        "fpl_cli.cli.league_season._fetch_draft_elements", new=AsyncMock(return_value=None),
     ) as fetch:
         yield fetch
 
@@ -625,3 +635,81 @@ def test_a_move_label_gives_the_gain_its_two_sides_and_a_wildcard_tag():
     )
 
     assert _move_label(move) == "Verbruggen for Martinez GW4 (+34: 50 v 16) (WC)"
+
+
+class TestAgainstTheDraft:
+    def test_the_payload_and_table_carry_the_draft_measures(
+        self, _no_points_fetch, _no_draft_elements_fetch,
+    ):
+        import json as _json
+
+        from fpl_cli.services.league_history_drafts import draft_snapshot_path
+        from fpl_cli.services.league_season_draft import DraftElement
+
+        store = _store("draft")
+        for gw in (1, 2):
+            store.append_rows(gw, [_row(gw, 1, "Alice", fpl_format="draft", entry_id=4242,
+                                        gross_points=40, squad=_squad(100), lost_claims=[])])
+        path = draft_snapshot_path(SEASON, LEAGUE_ID, 7)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(_json.dumps({
+            "choices": [
+                {"draft": 7, "index": i + 1, "round": i + 1, "pick": i + 1, "entry": 4242,
+                 "element": 9000 + i}
+                for i in range(15)
+            ],
+            "league_draft": {"id": 7, "event": 1},
+        }))
+        _no_points_fetch.return_value = {gw: _recorded_points() for gw in (1, 2)}
+        # Draft element ids differ from the codes, as the draft game numbers its own.
+        _no_draft_elements_fetch.return_value = {
+            9000 + i: DraftElement(code=100 + i, name=f"P{100 + i}", team="ARS",
+                                   position=_POSITIONS[i])
+            for i in range(15)
+        }
+
+        payload = _payload(_invoke(["--draft", "--format", "json"]))
+
+        alice = payload["data"]["managers"][0]
+        assert alice["draft_hold"]["difference"] == 0
+        assert alice["draft_hold"]["gameweeks"] == [1, 2]
+        draft = payload["data"]["drafts"][0]
+        assert (draft["first_gameweek"], draft["problem"]) == (1, None)
+        assert draft["picks"][0]["player"]["code"] == 100
+        assert _invoke(["--draft"]).stdout.count("Points by draft round") == 1
+
+    def test_a_classic_league_has_no_draft_measures(self):
+        store = _store()
+        store.append_rows(1, [_row(1, 1, "Alice", gross_points=50)])
+
+        payload = _payload(_invoke(["--format", "json"]))
+
+        assert payload["data"]["drafts"] is None
+        assert payload["data"]["managers"][0]["draft_hold"] is None
+
+
+def test_the_draft_player_list_is_read_through_each_code():
+    import asyncio as _asyncio
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get_bootstrap_static(self):
+            return {
+                "teams": [{"id": 3, "short_name": "ARS"}],
+                "elements": [
+                    {"id": 11, "code": 223094, "web_name": "Saka", "team": 3, "element_type": 3},
+                    {"id": 12, "code": 0, "web_name": "NoCode", "team": 3, "element_type": 2},
+                    "junk",
+                ],
+            }
+
+    with patch("fpl_cli.api.fpl_draft.FPLDraftClient", new=_Client):
+        elements = _asyncio.run(_real_fetch_draft_elements())
+
+    assert elements is not None and list(elements) == [11]
+    assert (elements[11].code, elements[11].position, elements[11].team) == (223094, "MID", "ARS")

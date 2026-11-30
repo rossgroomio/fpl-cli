@@ -256,6 +256,64 @@ def held_draft_gameweeks(season: str, league_id: int) -> HeldDraftGameweeks:
     return HeldDraftGameweeks(sorted(gameweeks), unplaced, len(snapshots) + len(markers))
 
 
+@dataclass(frozen=True)
+class RecordedDraft:
+    """One recorded draft, as the measures against the draft read it.
+
+    `gameweek` is when its squads first played (None for a snapshot with no
+    `league_draft`). `choices` are its pick rows as served, empty for a draft
+    whose picks were lost before any was saved, or a file that can't be read.
+    """
+
+    draft_id: int
+    gameweek: int | None
+    choices: list[dict[str, Any]]
+    lost: bool = False
+
+
+def recorded_drafts(season: str, league_id: int) -> list[RecordedDraft]:
+    """Every draft recorded for a league's season, snapshots and lost markers both.
+
+    Ordered by gameweek, unplaced ones last. A directory that can't be listed
+    reads as none recorded, as `held_draft_gameweeks()` does.
+    """
+    directory = draft_snapshot_dir(season, league_id)
+    try:
+        snapshots = sorted(directory.glob("draft-*.json"))
+        markers = sorted(directory.glob("lost-draft-*.json"))
+    except OSError:
+        return []
+    found: dict[int, RecordedDraft] = {}
+    for path in snapshots:
+        draft_id = api_id(_file_draft_id(path, "draft-"))
+        if draft_id is None:
+            continue
+        stored, _problem = _load_snapshot(path)
+        league_draft = stored.get(LEAGUE_DRAFT_KEY) if stored else None
+        event = api_id(league_draft.get("event")) if isinstance(league_draft, dict) else None
+        rows = [row for row in _choice_rows(stored) if row.get("draft") == draft_id] if stored else []
+        found[draft_id] = RecordedDraft(draft_id, event, rows)
+    for path in markers:
+        draft_id = api_id(_file_draft_id(path, "lost-draft-"))
+        if draft_id is None or draft_id in found:
+            continue
+        found[draft_id] = RecordedDraft(draft_id, _marker_event(path), [], lost=True)
+    return sorted(
+        found.values(),
+        key=lambda d: (d.gameweek is None, d.gameweek or 0, d.draft_id),
+    )
+
+
+def _file_draft_id(path: Path, prefix: str) -> int | None:
+    stem = path.stem
+    if not stem.startswith(prefix):
+        return None
+    try:
+        return int(stem[len(prefix):])
+    except ValueError:
+        return None
+
+
 def _stored_picks(path: Path, draft_id: int) -> tuple[Counter[str] | None, str | None]:
     """The picks a file holds for one draft, or what is wrong with it.
 

@@ -213,7 +213,7 @@ Which namespace each payload's `id` is in, and whether the row carries `code`:
 | `league-recap` | `squad[]`, `captain`, `vice_captain`, `transfers[]`, `transactions[]`, `lost_claims[]`, `fines[].players[]` | no id | yes (`code`, `player_in_code`, `player_out_code`) |
 | `league-recap` | `metadata.standout_players.top_scorers[]`, `.blanks[]` | main, under `--draft` too | yes |
 | `league-recap` | `metadata.player_of_the_month.months[].player` | no id (`code` and name) | yes, the award's player id, which is FPL's `code` |
-| `league-season` | `data.ownership[]`, `data.contested_claims[]` (draft only), `data.swaps[]` and each manager's `swaps` best/worst moves | no id (`code` and name) | yes; a player recorded with no `code` is left out and counted (`players.unresolved`, a qualifier for claims) rather than joined on his name |
+| `league-season` | `data.ownership[]`, `data.contested_claims[]` (draft only), `data.swaps[]`, each manager's `swaps` best/worst moves, and `data.drafts[]` picks, round bests and undrafted elevens (draft only) | no id (`code` and name) | yes; a player recorded with no `code` is left out and counted (`players.unresolved`, a qualifier for claims) rather than joined on his name |
 | `intel`, `intel show`, `intel resolve` | player notes, `intel resolve` rows | no id | yes, null where unresolved |
 | `squad grid` (classic and `--draft`) | `data[]` | no id (name, position, club) | no |
 | `squad` | `position_analysis.*.players[]`, `injury_risks[]`, `form_analysis.*[]` | no id | no |
@@ -2093,6 +2093,30 @@ span off the total once. `hits` is every hit recorded in the span; `net_total` i
 manager with a gameweek set aside, or a counted move in a gameweek with no recorded hit, because
 the gain and the hits would then cover different gameweeks.
 
+Draft leagues are also measured against each recorded draft, over the gameweeks it was in
+force (from the gameweek its squads first played to the gameweek before the next draft's, so a
+redraft starts a fresh baseline):
+
+- **Draft and hold (hindsight)** — each gameweek, the best valid eleven from the fifteen a
+  manager drafted against the best valid eleven from the squad they held, both on the same
+  points, summed over the gameweeks measured. `difference` is held minus drafted: positive
+  means the squad built since the draft did better. A manager missing a pick (one naming a
+  player or entry that can't be placed) has none for that draft.
+- **Points by draft round** — what each round's picks scored over the draft's measured
+  gameweeks, whoever held them, and the round's top scorer. Each pick also carries
+  `held_points`, what he scored in the gameweeks his drafting manager still held him.
+- **Best undrafted eleven** — the best valid eleven, on points summed over the draft's
+  window, from every player nobody drafted.
+
+The picks come from the draft snapshots `league-recap --draft` saves while FPL serves them,
+read through the draft game's player list (one request) to each player's `code`, and the
+points are the swap measures' (only gameweeks they accepted). Positions are the draft game's
+current ones. A draft whose picks were lost before any was saved, whose snapshot doesn't say
+its gameweek, or whose player list can't be fetched is named and left out, and a league with no
+draft recorded says so. A drafted or held player with no row in a measured gameweek's points
+file wasn't in FPL's list that week and counts as 0; those player-gameweeks are counted in a
+qualifier.
+
 **A gameweek that could not be measured is named, never scored as zero.** Every measure
 carries the gameweeks it covers, and gameweeks never captured, unreadable, reaching nobody,
 holding headline numbers only (no squad, so no bench, keeper or player measures), or holding
@@ -2103,8 +2127,8 @@ records only the first standings page of a large league). A measure with nothing
 `null` in the JSON and `-` in the table, never `0`. Managers are ordered by all-play win share
 (shown as Win %), then mean score, then their key — never by the order the standings endpoint
 served them; a late joiner's share rests on fewer pairings, which the W-D-L column shows.
-`-g` runs from 1 and stops at the latest recorded gameweek. Tables go to stdout; the coverage
-line, the hindsight footnote and the qualifiers go to stderr.
+`-g` runs from 1 and stops at the latest recorded gameweek. Tables and the legends beneath
+them go to stdout; the coverage line and the qualifiers go to stderr.
 
 **JSON:** `data.managers[]` has one entry per recorded manager, each with
 `manager_key`, `manager_name`, `first_recorded_gameweek`, `last_recorded_gameweek`,
@@ -2127,7 +2151,14 @@ classic. `data.swaps[]` has one entry per move with `manager_key`, `manager_name
 `best`, `worst`, `regret_measured` (squad places, not moves), `regret_total`, `worst_regret`,
 and for classic `hits`, `net_total` and `set_aside`); the totals are `null`, never `0`, for a
 classic manager whose transfer history could not be read or whose every transfer gameweek was
-set aside. `metadata` carries `season`, `fpl_format`, `league_id`, `gameweek` (the through
+set aside. For draft, each manager also carries `draft_hold` (`gameweeks`, `skipped_gameweeks`,
+`drafted_points`, `held_points`, `difference`; `null` figures where nothing was measured), and
+`data.drafts[]` has one entry per recorded draft (`null` for classic) with `draft_id`,
+`first_gameweek`, `last_gameweek`, `gameweeks`, `skipped_gameweeks`, `problem` (why it wasn't
+measured, else `null`), `rounds[]` (`round`, `picks`, `points`, `best`), `picks[]` (`round`,
+`pick`, `manager_key`, `manager_name`, `player` with `code`, `name`, `team` and `position`,
+`points`, `held_gameweeks`, `held_points`), `undrafted_xi[]`, `undrafted_points` and
+`unplaced_picks`. `metadata` carries `season`, `fpl_format`, `league_id`, `gameweek` (the through
 point), `start_gameweek`, `manager_count`, `score_basis`, `hindsight_measures`, `gaps`
 (`uncaptured`, `unreadable`, `unreached`, `coarse`, `claims_unrecorded`), `swap_points`
 (`source`, `reachable`, `gameweeks` usable, `unpublished`, `unverified`, `disagreeing[]`,
