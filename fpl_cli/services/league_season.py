@@ -54,7 +54,7 @@ from __future__ import annotations
 
 import dataclasses
 import statistics
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -68,7 +68,15 @@ from fpl_cli.models.league_history import (
 )
 from fpl_cli.services.best_xi import best_xi_selection
 from fpl_cli.services.league_history import LeagueHistoryError, LeagueHistoryStore
-from fpl_cli.services.league_history_drafts import held_draft_gameweeks
+from fpl_cli.services.league_history_drafts import held_draft_gameweeks, recorded_drafts
+from fpl_cli.services.league_season_draft import (
+    DraftElement,
+    DraftHold,
+    DraftMeasures,
+    ListedDraft,
+    build_draft_measures,
+    serialize_draft_hold,
+)
 from fpl_cli.services.league_season_swaps import (
     POINTS_SOURCE,
     LeagueSwaps,
@@ -91,6 +99,15 @@ LOW_RETURN_POINTS = 1
 # the bench reselects the eleven on the points it went on to score, and the
 # keeper measure asks whether the other keeper went on to score more.
 HINDSIGHT_MEASURES = ("bench", "keeper")
+
+# Beneath the draft-and-hold table as its legend, and in `qualifiers` for the
+# JSON, which has no table. The table renderer leaves it out of the notices
+# it prints so it isn't said twice.
+DRAFT_HINDSIGHT_NOTE = (
+    "Draft-and-hold is hindsight on both sides: the best valid eleven each gameweek from "
+    "the fifteen drafted, against the same from the squad held. Positive means the "
+    "squad built since the draft did better. A redraft starts a fresh baseline."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +240,9 @@ class ManagerSeason:
     players: PlayersUsed
     # Draft only; None for classic, which has no swap measure yet.
     swaps: ManagerSwaps | None = None
+    # Draft only: the best eleven from their drafted fifteen against the
+    # squad held (slice 4).
+    draft_hold: DraftHold | None = None
 
 
 @dataclass(frozen=True)
@@ -308,6 +328,8 @@ class LeagueSeason:
     qualifiers: list[str]
     # Draft only, like ownership.
     swaps: LeagueSwaps | None = None
+    # Draft only: the measures against each recorded draft.
+    draft: DraftMeasures | None = None
 
     @property
     def has_records(self) -> bool:
@@ -775,6 +797,10 @@ def build_league_season(
     swap_points: Mapping[int, Mapping[int, int]] | None = None,
     classic_transfers: Mapping[int, ClassicTransferRead] | None = None,
     transfers_unavailable: str | None = None,
+    draft_elements: Mapping[int, DraftElement] | None = None,
+    draft_elements_unavailable: bool = False,
+    listed_drafts: Sequence[ListedDraft] | None = None,
+    listed_drafts_unavailable: bool = False,
 ) -> LeagueSeason:
     """Fold one partition's ledger into season-to-date measures.
 
@@ -793,6 +819,15 @@ def build_league_season(
     from it is named. `transfers_unavailable` is the sentence saying why none
     could be read at all. Leaving both unset leaves a classic league without
     swap measures.
+
+    A draft league's measures against the draft read `draft_elements`, the
+    draft game's element ids to the main game's players, since the saved
+    picks name draft ids. They run when it is given, or when
+    `draft_elements_unavailable` says it could not be read, in which case
+    every draft is named as unmeasured. `listed_drafts` are the drafts the
+    league details say were held, so one with no saved snapshot is named and
+    still ends the draft before it; `listed_drafts_unavailable` says the list
+    could not be read, which is then said rather than read as no such draft.
     """
     is_draft = store.fpl_format == "draft"
     captured = [gw for gw in store.captured_gameweeks() if gw <= through_gameweek]
@@ -939,6 +974,21 @@ def build_league_season(
             dataclasses.replace(m, swaps=swaps.by_manager.get(m.manager_key)) for m in managers
         ]
 
+    draft: DraftMeasures | None = None
+    if is_draft and managers and swaps is not None and (
+        draft_elements is not None or draft_elements_unavailable
+    ):
+        draft = build_draft_measures(
+            swap_ledger, swap_points, swaps.coverage.usable,
+            recorded_drafts(store.season, store.league_id), draft_elements,
+            start_gameweek=start_gameweek, through_gameweek=through_gameweek, names=names,
+            listed=listed_drafts, listing_unavailable=listed_drafts_unavailable,
+        )
+        managers = [
+            dataclasses.replace(m, draft_hold=draft.by_manager.get(m.manager_key))
+            for m in managers
+        ]
+
     ownership: list[PlayerOwnership] | None = None
     if is_draft:
         for spell_key, spell in open_spells.items():
@@ -975,7 +1025,9 @@ def build_league_season(
             gaps, managers, start_gameweek,
             unresolved_claims=unresolved_claims, uncoded_holdings=uncoded_holdings,
             is_draft=is_draft,
-        ) + (_swap_qualifiers(swaps) if swaps is not None else [])
+        ) + (_swap_qualifiers(swaps) if swaps is not None else []) + (
+            _draft_qualifiers(draft) if draft is not None else []
+        )
     else:
         qualifiers = [
             f"No league history has been recorded through GW{through_gameweek}, so there is "
@@ -994,7 +1046,49 @@ def build_league_season(
         contested_claims=contested if is_draft else None,
         qualifiers=qualifiers,
         swaps=swaps,
+        draft=draft,
     )
+
+
+def _draft_qualifiers(draft: DraftMeasures) -> list[str]:
+    lines: list[str] = []
+    if not draft.drafts_recorded:
+        lines.append(
+            "No draft is recorded for this league, so nothing can be measured against it: "
+            "'fpl league-recap --draft' saves each draft's picks while FPL still serves them.",
+        )
+    for w in draft.windows:
+        if w.problem is None:
+            continue
+        span = (
+            f" (GW{w.first_gameweek}-GW{w.last_gameweek})" if w.first_gameweek is not None else ""
+        )
+        lines.append(f"The draft{span} isn't measured: {w.problem}.")
+    if draft.without_gameweek and any(w.problem is None for w in draft.windows):
+        lines.append(
+            "A draft with no recorded gameweek can't end the one before it, so that one is "
+            "measured as if it ran to the latest gameweek, across any redraft the record hides.",
+        )
+    if draft.listing_unavailable and any(w.problem is None for w in draft.windows):
+        lines.append(
+            "FPL's list of this league's drafts could not be read, so a redraft nobody saved "
+            "can't be ruled out: a draft measured here may run across one.",
+        )
+    for w in draft.windows:
+        if w.unplaced_picks:
+            lines.append(
+                f"{w.unplaced_picks} pick(s) in the draft from GW{w.first_gameweek} name a player "
+                f"or manager that can't be placed; a manager missing one has no draft-and-hold "
+                f"for that draft.",
+            )
+    if draft.missing_rows:
+        lines.append(
+            f"{draft.missing_rows} drafted or held player-gameweek(s) had no row in the points "
+            f"file, so the player wasn't in FPL's list that week, and count as 0.",
+        )
+    if any(w.problem is None for w in draft.windows):
+        lines.append(DRAFT_HINDSIGHT_NOTE)
+    return lines
 
 
 def _finish_manager(
@@ -1120,6 +1214,9 @@ def serialize_manager_season(manager: ManagerSeason) -> dict[str, object]:
             "bench_keeper_came_on": keeper.bench_keeper_came_on,
         },
         "swaps": None if manager.swaps is None else serialize_manager_swaps(manager.swaps),
+        "draft_hold": (
+            None if manager.draft_hold is None else serialize_draft_hold(manager.draft_hold)
+        ),
         "players": {
             "gameweeks": players.gameweeks,
             "squad_gameweeks": players.squad_gameweeks,

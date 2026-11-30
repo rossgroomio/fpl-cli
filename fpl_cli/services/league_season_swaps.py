@@ -243,6 +243,11 @@ class SwapLedger:
     hits: dict[int, dict[int, int]] = field(default_factory=dict)
     free_hits: dict[int, set[int]] = field(default_factory=dict)
     wildcards: dict[int, set[int]] = field(default_factory=dict)
+    # Each squad player's position as last recorded, and each manager's FPL
+    # entry id to their manager key: what the measures against the draft
+    # read the held squads and the draft's picks with.
+    positions: dict[int, str] = field(default_factory=dict)
+    entries: dict[int, int] = field(default_factory=dict)
     unreconciled: list[tuple[int, int]] = field(default_factory=list)
     unchecked: list[tuple[int, int]] = field(default_factory=list)
     transfers_missing: list[int] = field(default_factory=list)
@@ -254,6 +259,8 @@ class SwapLedger:
             if row.capture_status is not CaptureStatus.OK:
                 continue
             self.move_gameweeks.setdefault(key, []).append(gameweek)
+            if row.entry_id is not None:
+                self.entries[row.entry_id] = key
             if row.transfer_cost is not None:
                 self.hits.setdefault(key, {})[gameweek] = row.transfer_cost
             if row.active_chip == "freehit":
@@ -269,6 +276,7 @@ class SwapLedger:
                 for p in row.squad:
                     if p.code is not None and not p.unmatched:
                         recorded[p.code] = p.points
+                        self.positions[p.code] = p.position
             self._record_moves(key, gameweek, row)
 
     def _record_moves(self, key: int, gameweek: int, row: LeagueHistoryRow) -> None:

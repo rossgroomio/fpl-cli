@@ -93,6 +93,12 @@ ALLOWED_ON_STDOUT: dict[tuple[str, str], str] = {
         "squad places produced, counted once per squad place; positive means keeping them would "
         "have done better.[/dim]",
     ): "the legend for the swap table's columns",
+    (
+        "league_season.py",
+        "[dim]* hindsight: the best valid eleven each gameweek from the fifteen drafted, against "
+        "the same from the squad held; positive means the squad built since did better; "
+        "a redraft starts a fresh baseline[/dim]",
+    ): "the legend for the Draft and hold table's starred title",
     # Not content: the one save confirmation #394 left on stdout, because the
     # question is wider than this command. `preview`, `league-recap`, `ratings`
     # and `sell-prices` print theirs on stdout too, and #387 asked for one

@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
     from fpl_cli.services.league_season import LeagueSeason
     from fpl_cli.services.league_season_classic_moves import ClassicTransferRead
+    from fpl_cli.services.league_season_draft import DraftElement, ListedDraft
     from fpl_cli.services.league_season_swaps import SwapMove
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,7 @@ def league_season_command(
         serialize_ownership,
     )
     from fpl_cli.services.league_season_classic_moves import classic_entry_ids
+    from fpl_cli.services.league_season_draft import serialize_draft_window
     from fpl_cli.services.league_season_swaps import serialize_swap_move
 
     settings = get_settings(ctx)
@@ -156,9 +158,19 @@ def league_season_command(
                         "FPL's transfer history could not be fetched, so the classic swap "
                         "measures are left out rather than scored as zero."
                     )
+        draft_elements = (
+            asyncio.run(_fetch_draft_elements()) if is_draft and swap_gameweeks else None
+        )
+        listed_drafts = (
+            asyncio.run(_fetch_listed_drafts(league_id)) if is_draft and swap_gameweeks else None
+        )
         result = build_league_season(
             store, through, swap_points=swap_points,
             classic_transfers=classic_transfers, transfers_unavailable=transfers_unavailable,
+            draft_elements=draft_elements,
+            draft_elements_unavailable=is_draft and bool(swap_gameweeks) and draft_elements is None,
+            listed_drafts=listed_drafts,
+            listed_drafts_unavailable=is_draft and bool(swap_gameweeks) and listed_drafts is None,
         )
 
         if output_format == "json":
@@ -178,6 +190,10 @@ def league_season_command(
                     "swaps": (
                         None if result.swaps is None
                         else [serialize_swap_move(m) for m in result.swaps.moves]
+                    ),
+                    "drafts": (
+                        None if result.draft is None
+                        else [serialize_draft_window(w) for w in result.draft.windows]
                     ),
                 },
                 metadata={
@@ -226,6 +242,73 @@ async def _fetch_swap_points(
         # still stand, so this degrades rather than fails (#170).
         logger.warning("Could not fetch player points for swap value: %s", exc)
         return None
+
+
+async def _fetch_draft_elements() -> dict[int, DraftElement] | None:
+    """The draft game's players, by its own element id, as the main game knows them.
+
+    The saved draft picks name draft element ids, which the draft game numbers
+    on its own, so each is read through the player's `code`. None when the
+    player list can't be had, which leaves the measures against the draft out.
+    """
+    from fpl_cli.api.fpl_draft import FPLDraftClient
+    from fpl_cli.models.player import POSITION_MAP, usable_code
+    from fpl_cli.services.league_season_draft import DraftElement
+
+    try:
+        async with FPLDraftClient() as client:
+            bootstrap = await client.get_bootstrap_static()
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        logger.warning("Could not fetch the draft player list: %s", exc)
+        return None
+    teams = {
+        t.get("id"): t.get("short_name") for t in bootstrap.get("teams") or []
+        if isinstance(t, dict)
+    }
+    elements: dict[int, DraftElement] = {}
+    for e in bootstrap.get("elements") or []:
+        if not isinstance(e, dict):
+            continue
+        element_id, code = e.get("id"), usable_code(e.get("code"))
+        element_type = e.get("element_type")
+        position = POSITION_MAP.get(element_type) if isinstance(element_type, int) else None
+        if not isinstance(element_id, int) or code is None or position is None:
+            continue
+        elements[element_id] = DraftElement(
+            code=code, name=str(e.get("web_name") or ""),
+            team=str(teams.get(e.get("team")) or "???"), position=position,
+        )
+    return elements or None
+
+
+async def _fetch_listed_drafts(league_id: int) -> list[ListedDraft] | None:
+    """The drafts the league details say were held, with the gameweek each came into force.
+
+    The saved snapshots only know the drafts `league-recap --draft` got to; FPL
+    lists every held one, so a redraft nobody recorded still ends the draft
+    before it. None when the details can't be had, which leaves the measures
+    to the snapshots alone.
+    """
+    from fpl_cli.api.fpl_draft import FPLDraftClient
+    from fpl_cli.services.league_history_drafts import api_id, completed_drafts
+    from fpl_cli.services.league_season_draft import ListedDraft
+
+    try:
+        async with FPLDraftClient() as client:
+            details = await client.get_league_details(league_id)
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        logger.warning("Could not fetch the draft league's details: %s", exc)
+        return None
+    league = details.get("league") if isinstance(details, dict) else None
+    found = league.get("drafts") if isinstance(league, dict) else None
+    if not isinstance(found, list):
+        return None
+    listed: list[ListedDraft] = []
+    for entry in completed_drafts(found):
+        draft_id = api_id(entry["id"])
+        if draft_id is not None:
+            listed.append(ListedDraft(draft_id, api_id(entry.get("event"))))
+    return listed
 
 
 # Transfer histories read at once.
@@ -315,6 +398,8 @@ def _swap_points_metadata(result: LeagueSeason) -> dict[str, object] | None:
 
 
 def _render(result: LeagueSeason) -> None:
+    from fpl_cli.services.league_season import DRAFT_HINDSIGHT_NOTE
+
     console.print(Panel.fit(
         f"[bold blue]League Season - {result.season} ({result.fpl_format})[/bold blue]",
     ))
@@ -417,8 +502,17 @@ def _render(result: LeagueSeason) -> None:
     ):
         _render_swaps(result)
 
+    draft_legend = result.draft is not None and any(
+        w.problem is None for w in result.draft.windows
+    )
+    if draft_legend:
+        _render_draft(result)
+
     error_console.print()
     for line in result.qualifiers:
+        # The draft-and-hold legend is already under its table.
+        if draft_legend and line == DRAFT_HINDSIGHT_NOTE:
+            continue
         error_console.print(f"[dim]{rich_escape(line)}[/dim]")
 
 
@@ -437,6 +531,67 @@ def _move_label(move: SwapMove) -> str:
         f"{move.player_in.name} for {move.player_out.name} GW{move.gameweek} "
         f"({signed}{sides}){wildcard}"
     )
+
+
+def _render_draft(result: LeagueSeason) -> None:
+    draft = result.draft
+    if draft is None:
+        return
+    hold = Table(title="Draft and hold*", show_header=True, header_style="bold")
+    hold.add_column("Manager")
+    hold.add_column("GWs", justify="right")
+    hold.add_column("Drafted XI", justify="right")
+    hold.add_column("Held XI", justify="right")
+    hold.add_column("Difference", justify="right")
+    for m in result.managers:
+        h = m.draft_hold
+        if h is None:
+            continue
+        hold.add_row(
+            rich_escape(m.manager_name),
+            str(len(h.gameweeks)),
+            "-" if h.drafted_points is None else str(h.drafted_points),
+            "-" if h.held_points is None else str(h.held_points),
+            "-" if h.difference is None else f"{h.difference:+d}",
+        )
+    console.print(hold)
+    console.print(
+        "[dim]* hindsight: the best valid eleven each gameweek from the fifteen drafted, "
+        "against the same from the squad held; positive means the squad built since did "
+        "better; a redraft starts a fresh baseline[/dim]",
+    )
+
+    for w in draft.windows:
+        if w.problem is not None:
+            continue
+        span = f"GW{w.first_gameweek}-GW{w.last_gameweek}"
+        # Say which gameweeks the figures leave out, so a window with a week
+        # set aside doesn't read as a full one.
+        left_out = f"; {format_gameweek_list(w.skipped)} left out" if w.skipped else ""
+        rounds = Table(title=f"Points by draft round ({span}{left_out})", show_header=True,
+                       header_style="bold")
+        rounds.add_column("Round", justify="right")
+        rounds.add_column("Points (whoever held)", justify="right")
+        rounds.add_column("Points (drafter held)", justify="right")
+        rounds.add_column("Best pick")
+        for r in w.rounds:
+            best = r.best
+            rounds.add_row(
+                str(r.round),
+                str(r.points),
+                "-" if r.held_points is None else str(r.held_points),
+                "-" if best is None else rich_escape(
+                    f"{best.name} ({best.manager_name}) {best.points}"
+                    + ("" if best.held_points is None else f" ({best.held_points} held)"),
+                ),
+            )
+        console.print(rounds)
+        if w.undrafted_xi:
+            players = ", ".join(f"{p.name} {p.points}" for p in w.undrafted_xi)
+            console.print(rich_escape(
+                f"Best eleven from players not drafted on draft day ({span}): "
+                f"{w.undrafted_points} points - {players}",
+            ))
 
 
 def _render_swaps(result: LeagueSeason) -> None:

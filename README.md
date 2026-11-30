@@ -62,7 +62,7 @@ $ fpl league                       # Live league standings
 $ fpl league-recap                 # Awards, standout players, standings movement, and streaks
 $ fpl league-recap --summarise     # Add the LLM editorial for the group chat
 $ fpl league-fines                 # Who owes what this season, and which weeks were ruled
-$ fpl league-season                # How the season has gone: spread, all-play, bench, keepers, players used, swap value
+$ fpl league-season                # How the season has gone: spread, all-play, bench, keepers, players used, swap value, against the draft
 ```
 
 `review --summarise` writes its "Next Week" section against next gameweek's fixtures —
