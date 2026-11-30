@@ -457,9 +457,11 @@ def _render(result: LeagueSeason) -> None:
             f"{p.low_return_starts} of {p.starts}" if p.starts else "-",
         )
     console.print(squads)
+    # Draft has no armband, so only classic says where it stayed.
+    armband = ", armband left where it was," if result.fpl_format == "classic" else ""
     console.print(
-        "[dim]* hindsight: the best valid eleven from the squad held, armband left where it "
-        "was, and whether the benched keeper went on to outscore the one started[/dim]",
+        f"[dim]* hindsight: the best valid eleven from the squad held{armband} and whether "
+        "the benched keeper went on to outscore the one started[/dim]",
     )
 
     if result.ownership:
@@ -571,7 +573,7 @@ def _render_draft(result: LeagueSeason) -> None:
         rounds = Table(title=f"Points by draft round ({span}{left_out})", show_header=True,
                        header_style="bold")
         rounds.add_column("Round", justify="right")
-        rounds.add_column("Points (whoever held)", justify="right")
+        rounds.add_column("Points (total)", justify="right")
         rounds.add_column("Points (drafter held)", justify="right")
         rounds.add_column("Best pick")
         for r in w.rounds:

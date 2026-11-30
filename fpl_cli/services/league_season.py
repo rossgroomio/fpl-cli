@@ -677,9 +677,10 @@ def _qualifiers(
                 f"{format_gameweek_list(manager.unmeasured_gameweeks)}, so nobody's all-play "
                 f"counts a pairing with them there.",
             )
+    armband = "" if is_draft else ", with the armband left where it was"
     lines.append(
         "Points left on the bench are hindsight: the best valid eleven from the recorded "
-        "squad on the points it scored, any formation, with the armband left where it was. "
+        f"squad on the points it scored, any formation{armband}. "
         "Whether the benched keeper outscored the one started is hindsight too.",
     )
     return lines

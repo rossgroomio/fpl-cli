@@ -706,7 +706,7 @@ class TestAgainstTheDraft:
         assert draft["picks"][0]["held_points"] == draft["picks"][0]["points"]
         out = _invoke(["--draft"]).stdout
         assert out.count("Points by draft round") == 1
-        assert "whoever" in out and "drafter" in out
+        assert "(total)" in out and "drafter" in out
 
     def test_a_listed_draft_with_no_snapshot_is_named_in_the_payload(
         self, _no_points_fetch, _no_draft_elements_fetch, _no_listed_drafts_fetch,
@@ -853,3 +853,14 @@ def test_a_failed_league_details_read_leaves_the_listing_out():
 
     with patch("fpl_cli.api.fpl_draft.FPLDraftClient", new=_Client):
         assert _asyncio.run(_real_fetch_listed_drafts(123)) is None
+
+
+def test_the_bench_legend_names_the_armband_only_for_classic():
+    for fmt in ("classic", "draft"):
+        store = _store(fmt)
+        store.append_rows(1, [_row(1, 1, "Alice", fpl_format=fmt, gross_points=50,
+                                   squad=_squad(100), lost_claims=[] if fmt == "draft" else None)])
+        args = ["--draft"] if fmt == "draft" else []
+        result = _invoke(args)
+        text = " ".join((result.stdout + result.stderr).split())
+        assert ("armband" in text) is (fmt == "classic"), fmt

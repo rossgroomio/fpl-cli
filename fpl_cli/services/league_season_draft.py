@@ -7,9 +7,9 @@ Three questions about each recorded draft, over the gameweeks it was in force:
   held. Both sides are hindsight, picked the same way, so the difference is
   what the manager's moves since the draft did for them: positive means the
   squad they built beat the one they drafted.
-- **Points by draft round**: what each round's picks scored while the draft
-  was in force, whoever held them, and what each pick scored for the manager
-  who drafted him.
+- **Points by draft round**: what each round's picks scored in total while
+  the draft was in force, whether anyone held them or not, and what each pick
+  scored for the manager who drafted him.
 - **The best undrafted eleven**: the best valid eleven, on points over the
   draft's window, from every player nobody drafted.
 
@@ -89,7 +89,7 @@ class DraftPickPoints:
     name: str
     team: str
     position: str
-    # Over the draft's measured gameweeks, whoever held him.
+    # Over the draft's measured gameweeks in total, owned or not.
     points: int
     # The measured gameweeks the drafting manager held him, a stint after
     # letting him go and signing him again included.

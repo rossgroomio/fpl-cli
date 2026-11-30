@@ -82,8 +82,8 @@ ALLOWED_ON_STDOUT: dict[tuple[str, str], str] = {
     ("_review_classic.py", "[dim]...and {nearby_omitted} more within 25[/dim]"): "the tail of the Nearby Rivals listing",
     (
         "league_season.py",
-        "[dim]* hindsight: the best valid eleven from the squad held, armband left where it was, "
-        "and whether the benched keeper went on to outscore the one started[/dim]",
+        "[dim]* hindsight: the best valid eleven from the squad held{armband} and whether "
+        "the benched keeper went on to outscore the one started[/dim]",
     ): "the legend for the Squads table's starred columns",
     (
         "league_season.py",
