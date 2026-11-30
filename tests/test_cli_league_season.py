@@ -11,6 +11,7 @@ from click.testing import CliRunner
 
 from fpl_cli.cli.league_season import _fetch_classic_transfers as _real_fetch_classic_transfers
 from fpl_cli.cli.league_season import _fetch_draft_elements as _real_fetch_draft_elements
+from fpl_cli.cli.league_season import _fetch_listed_drafts as _real_fetch_listed_drafts
 from fpl_cli.cli.league_season import _fetch_swap_points as _real_fetch_swap_points
 from fpl_cli.cli.league_season import league_season_command
 from fpl_cli.models.league_history import LedgerLostClaim, LedgerPlayer, LedgerTransaction
@@ -60,6 +61,15 @@ def _no_draft_elements_fetch():
     """The measures against the draft fetch the draft game's player list; no test reaches it."""
     with patch(
         "fpl_cli.cli.league_season._fetch_draft_elements", new=AsyncMock(return_value=None),
+    ) as fetch:
+        yield fetch
+
+
+@pytest.fixture(autouse=True)
+def _no_listed_drafts_fetch():
+    """The draft league's list of held drafts comes from FPL; no test reaches it."""
+    with patch(
+        "fpl_cli.cli.league_season._fetch_listed_drafts", new=AsyncMock(return_value=None),
     ) as fetch:
         yield fetch
 
@@ -639,7 +649,9 @@ def test_a_move_label_gives_the_gain_its_two_sides_and_a_wildcard_tag():
 
 class TestAgainstTheDraft:
     @staticmethod
-    def _seed(_no_points_fetch, _no_draft_elements_fetch, *, points: bool = True) -> None:
+    def _seed(
+        _no_points_fetch, _no_draft_elements_fetch, *, points: bool = True, pool: bool = False,
+    ) -> None:
         import json as _json
 
         from fpl_cli.services.league_history_drafts import draft_snapshot_path
@@ -668,6 +680,13 @@ class TestAgainstTheDraft:
                                    position=_POSITIONS[i])
             for i in range(15)
         }
+        if pool:
+            # Players nobody drafted, enough to field an eleven from.
+            _no_draft_elements_fetch.return_value.update({
+                9100 + i: DraftElement(code=300 + i, name=f"Q{300 + i}", team="CHE",
+                                       position=_POSITIONS[i])
+                for i in range(15)
+            })
 
     def test_the_payload_and_table_carry_the_draft_measures(
         self, _no_points_fetch, _no_draft_elements_fetch,
@@ -688,6 +707,38 @@ class TestAgainstTheDraft:
         out = _invoke(["--draft"]).stdout
         assert out.count("Points by draft round") == 1
         assert "whoever" in out and "drafter" in out
+
+    def test_a_listed_draft_with_no_snapshot_is_named_in_the_payload(
+        self, _no_points_fetch, _no_draft_elements_fetch, _no_listed_drafts_fetch,
+    ):
+        from fpl_cli.services.league_season_draft import ListedDraft
+
+        self._seed(_no_points_fetch, _no_draft_elements_fetch)
+        # FPL lists a redraft from GW2 that `league-recap --draft` never saved.
+        _no_listed_drafts_fetch.return_value = [ListedDraft(7, 1), ListedDraft(8, 2)]
+
+        payload = _payload(_invoke(["--draft", "--format", "json"]))
+
+        first, second = payload["data"]["drafts"]
+        assert (first["draft_id"], first["last_gameweek"], first["problem"]) == (7, 1, None)
+        assert second["draft_id"] == 8
+        assert "no snapshot of its picks was saved" in second["problem"]
+
+    def test_the_hindsight_note_is_said_once_in_the_table_and_kept_in_the_json(
+        self, _no_points_fetch, _no_draft_elements_fetch,
+    ):
+        self._seed(_no_points_fetch, _no_draft_elements_fetch, pool=True)
+
+        table = _invoke(["--draft"])
+        payload = _payload(_invoke(["--draft", "--format", "json"]))
+
+        said = " ".join((table.stdout + table.stderr).split())
+        assert said.count("positive means the squad built since") == 1
+        assert " ".join(table.stdout.split()).count("positive means the squad built since") == 1
+        assert "Draft-and-hold is hindsight" not in table.stderr
+        assert any("Draft-and-hold is hindsight" in q for q in payload["metadata"]["qualifiers"])
+        # And the undrafted line says what "undrafted" means.
+        assert "not drafted on draft day" in table.stdout
 
     def test_a_draft_whose_points_could_not_be_fetched_prints_no_round_table(
         self, _no_points_fetch, _no_draft_elements_fetch,
@@ -738,3 +789,48 @@ def test_the_draft_player_list_is_read_through_each_code():
 
     assert elements is not None and list(elements) == [11]
     assert (elements[11].code, elements[11].position, elements[11].team) == (223094, "MID", "ARS")
+
+
+def test_the_listed_drafts_are_the_held_ones_with_their_gameweeks():
+    import asyncio as _asyncio
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get_league_details(self, league_id):
+            return {"league": {"drafts": [
+                {"id": 7, "event": 1, "draft_completed": "2026-08-01T10:00:00Z"},
+                # Scheduled but not held yet: nothing has changed squads, so nothing to name.
+                {"id": 8, "event": 18, "draft_completed": None},
+                {"id": 9, "draft_completed": True},
+                "junk",
+            ]}}
+
+    with patch("fpl_cli.api.fpl_draft.FPLDraftClient", new=_Client):
+        listed = _asyncio.run(_real_fetch_listed_drafts(123))
+
+    assert listed is not None
+    assert [(d.draft_id, d.gameweek) for d in listed] == [(7, 1), (9, None)]
+
+
+def test_a_failed_league_details_read_leaves_the_listing_out():
+    import asyncio as _asyncio
+
+    import httpx
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get_league_details(self, league_id):
+            raise httpx.ConnectError("no route")
+
+    with patch("fpl_cli.api.fpl_draft.FPLDraftClient", new=_Client):
+        assert _asyncio.run(_real_fetch_listed_drafts(123)) is None

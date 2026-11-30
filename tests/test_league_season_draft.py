@@ -10,6 +10,7 @@ from fpl_cli.services.league_history_drafts import draft_snapshot_path, lost_dra
 from fpl_cli.services.league_season import build_league_season, serialize_manager_season
 from fpl_cli.services.league_season_draft import (
     DraftElement,
+    ListedDraft,
     best_eleven,
     serialize_draft_window,
 )
@@ -78,6 +79,7 @@ class _League:
         unmapped: frozenset[int] = frozenset(),
         bad_weeks: frozenset[int] = frozenset(),
         squad_overrides: dict[tuple[int, int], list[int]] | None = None,
+        listed: list[ListedDraft] | None = None,
     ):
         """Write the ledger and measure it.
 
@@ -135,6 +137,7 @@ class _League:
             self.store, self.gameweeks[-1], swap_points=swap_points,
             draft_elements=_elements(self.codes) if elements == "all" else None,
             draft_elements_unavailable=elements is None,
+            listed_drafts=listed,
         )
 
 
@@ -510,3 +513,59 @@ class TestRedraftsAndRecords:
         assert result.draft.without_gameweek == 1
         assert any("can't end the one before it" in q for q in result.qualifiers)
         assert [w.last_gameweek for w in result.draft.windows if w.problem is None] == [6]
+
+
+class TestDraftsFplListsButNobodySaved:
+    @staticmethod
+    def _redraft_league() -> _League:
+        league = _League()
+        _save_draft(1, 1, league.squads)
+        new = {1: [*range(100, 105), *range(905, 915)], 2: list(range(200, 215))}
+        league.redraft = (3, new)
+        return league
+
+    def test_without_the_listing_an_unrecorded_redraft_leaves_the_window_running_on(self):
+        # What the listing guards against: no snapshot of the GW3 redraft, so nothing ends
+        # draft 1, which then judges the redrafted squads against the old fifteen.
+        result = self._redraft_league().build()
+
+        assert [(w.draft_id, w.last_gameweek) for w in result.draft.windows] == [(1, 4)]
+
+    def test_a_listed_draft_with_no_snapshot_is_named_and_ends_the_one_before(self):
+        result = self._redraft_league().build(listed=[ListedDraft(1, 1), ListedDraft(2, 3)])
+
+        first, second = result.draft.windows
+        assert (first.draft_id, first.first_gameweek, first.last_gameweek) == (1, 1, 2)
+        assert first.problem is None
+        assert _hold(result).gameweeks == [1, 2]
+        assert (second.draft_id, second.first_gameweek, second.last_gameweek) == (2, 3, 4)
+        assert second.problem is not None
+        assert "FPL lists it but no snapshot of its picks was saved" in second.problem
+        assert any("GW3-GW4) isn't measured: FPL lists it" in q for q in result.qualifiers)
+
+    def test_a_listed_draft_that_was_saved_changes_nothing(self):
+        league = _League()
+        _save_draft(1, 1, league.squads)
+
+        result = league.build(listed=[ListedDraft(1, 1)])
+
+        assert [(w.draft_id, w.problem) for w in result.draft.windows] == [(1, None)]
+        assert _hold(result).gameweeks == [1, 2, 3, 4]
+
+    def test_a_listed_draft_with_no_gameweek_is_named_and_counted(self):
+        league = _League()
+        _save_draft(1, 1, league.squads)
+
+        result = league.build(listed=[ListedDraft(1, 1), ListedDraft(2, None)])
+
+        unplaced = next(w for w in result.draft.windows if w.draft_id == 2)
+        assert unplaced.problem == "FPL lists it with no gameweek and no snapshot of its picks was saved"
+        assert result.draft.without_gameweek == 1
+
+    def test_listed_drafts_do_not_make_a_league_with_no_snapshot_recorded(self):
+        result = _League().build(listed=[ListedDraft(1, 1)])
+
+        # Still "no draft is recorded": nothing has been saved, whatever FPL lists.
+        assert result.draft.drafts_recorded is False
+        assert any("No draft is recorded" in q for q in result.qualifiers)
+        assert result.draft.windows[0].problem is not None

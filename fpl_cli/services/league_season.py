@@ -54,7 +54,7 @@ from __future__ import annotations
 
 import dataclasses
 import statistics
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -73,6 +73,7 @@ from fpl_cli.services.league_season_draft import (
     DraftElement,
     DraftHold,
     DraftMeasures,
+    ListedDraft,
     build_draft_measures,
     serialize_draft_hold,
 )
@@ -98,6 +99,15 @@ LOW_RETURN_POINTS = 1
 # the bench reselects the eleven on the points it went on to score, and the
 # keeper measure asks whether the other keeper went on to score more.
 HINDSIGHT_MEASURES = ("bench", "keeper")
+
+# Beneath the draft-and-hold table as its legend, and in `qualifiers` for the
+# JSON, which has no table. The table renderer leaves it out of the notices
+# it prints so it isn't said twice.
+DRAFT_HINDSIGHT_NOTE = (
+    "Draft-and-hold is hindsight on both sides: the best valid eleven each gameweek from "
+    "the fifteen drafted, against the same from the squad held. Positive means the "
+    "squad built since the draft did better. A redraft starts a fresh baseline."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -789,6 +799,7 @@ def build_league_season(
     transfers_unavailable: str | None = None,
     draft_elements: Mapping[int, DraftElement] | None = None,
     draft_elements_unavailable: bool = False,
+    listed_drafts: Sequence[ListedDraft] | None = None,
 ) -> LeagueSeason:
     """Fold one partition's ledger into season-to-date measures.
 
@@ -812,7 +823,9 @@ def build_league_season(
     draft game's element ids to the main game's players, since the saved
     picks name draft ids. They run when it is given, or when
     `draft_elements_unavailable` says it could not be read, in which case
-    every draft is named as unmeasured.
+    every draft is named as unmeasured. `listed_drafts` are the drafts the
+    league details say were held, so one with no saved snapshot is named and
+    still ends the draft before it.
     """
     is_draft = store.fpl_format == "draft"
     captured = [gw for gw in store.captured_gameweeks() if gw <= through_gameweek]
@@ -967,6 +980,7 @@ def build_league_season(
             swap_ledger, swap_points, swaps.coverage.usable,
             recorded_drafts(store.season, store.league_id), draft_elements,
             start_gameweek=start_gameweek, through_gameweek=through_gameweek, names=names,
+            listed=listed_drafts,
         )
         managers = [
             dataclasses.replace(m, draft_hold=draft.by_manager.get(m.manager_key))
@@ -1066,11 +1080,7 @@ def _draft_qualifiers(draft: DraftMeasures) -> list[str]:
             f"file, so the player wasn't in FPL's list that week, and count as 0.",
         )
     if any(w.problem is None for w in draft.windows):
-        lines.append(
-            "Draft-and-hold is hindsight on both sides: the best valid eleven each gameweek from "
-            "the fifteen drafted, against the same from the squad held. Positive means the "
-            "squad built since the draft did better. A redraft starts a fresh baseline.",
-        )
+        lines.append(DRAFT_HINDSIGHT_NOTE)
     return lines
 
 

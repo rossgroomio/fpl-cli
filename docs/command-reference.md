@@ -2111,13 +2111,19 @@ redraft starts a fresh baseline):
   per pick). A player the drafter dropped and later signed again counts both stints. A pick's
   `held_points` is `null`, and the round's with it, when the drafter has no recorded squad in a
   measured gameweek: whether he held the player then is unknown, not "no".
-- **Best undrafted eleven** — the best valid eleven, on points summed over the draft's
-  window, from every player nobody drafted. A player named in any pick counts as drafted, even
-  when his manager can't be placed.
+- **Best eleven from players not drafted on draft day** (`undrafted_xi` in the JSON) — the
+  best valid eleven, on points summed over the draft's window, from every player nobody
+  drafted. That is not the same as unowned: players picked up on waivers or as free agents
+  since were still not drafted, and their points count for their new owners. A player named in
+  any pick counts as drafted, even when his manager can't be placed.
 
 The picks come from the draft snapshots `league-recap --draft` saves while FPL serves them,
 read through the draft game's player list (one request) to each player's `code`, and the
-points are the swap measures' (only gameweeks they accepted). Positions are the draft game's
+points are the swap measures' (only gameweeks they accepted). The draft league's details
+(one more request) list every held draft: one with no saved snapshot, such as a redraft the
+recap never captured, is named as unmeasured and still ends the draft before it, so that
+draft's window doesn't run on across the redraft. Without the details (the request failed)
+only the snapshots are known. Positions are the draft game's
 current ones. A draft is named and left out, never printed as zeros, when its picks were lost
 before any was saved, its snapshot doesn't say its gameweek, the player list can't be
 fetched, no gameweek in its window has usable points, none of its picks can be placed, or most

@@ -38,11 +38,10 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from fpl_cli.services.league_history_drafts import api_id
+from fpl_cli.services.league_history_drafts import RecordedDraft, api_id
 from fpl_cli.services.scoring.constants import VALID_FORMATIONS
 
 if TYPE_CHECKING:
-    from fpl_cli.services.league_history_drafts import RecordedDraft
     from fpl_cli.services.league_season_swaps import SwapLedger
 
 _POSITIONS = ("GK", "DEF", "MID", "FWD")
@@ -54,6 +53,19 @@ SQUAD_SIZE = 15
 # squad when the draft came into force, or the picks are not read as the
 # players they name (a player list from another season, a join on the wrong id).
 _MIN_PICK_AGREEMENT = 0.5
+
+
+@dataclass(frozen=True)
+class ListedDraft:
+    """A draft FPL's league details say has been held, and when it came into force.
+
+    The league details list every held draft whether or not a snapshot of its
+    picks was ever saved, so a redraft nobody recorded still ends the draft
+    before it. `gameweek` is None when the entry doesn't say.
+    """
+
+    draft_id: int
+    gameweek: int | None
 
 
 @dataclass(frozen=True)
@@ -240,14 +252,29 @@ def build_draft_measures(
     start_gameweek: int,
     through_gameweek: int,
     names: Mapping[int, str],
+    listed: Sequence[ListedDraft] | None = None,
 ) -> DraftMeasures:
     """Measure every recorded draft over the gameweeks it was in force.
 
     `usable` are the gameweeks whose points the swap measures accepted.
     `elements` maps the draft game's element ids, which the picks name, to
     the main game's players; None when the draft game's player list could not
-    be read, which leaves every draft unmeasured and says so.
+    be read, which leaves every draft unmeasured and says so. `listed` are the
+    drafts the league details say were held (None when they could not be
+    read): one with no saved snapshot is named, and still ends the draft before
+    it, so a redraft nobody recorded doesn't leave the earlier window running
+    on across it.
     """
+    recorded = list(drafts)
+    saved_ids = {d.draft_id for d in recorded}
+    unsaved = {ld.draft_id for ld in listed or () if ld.draft_id not in saved_ids}
+    drafts = sorted(
+        [*recorded, *(
+            RecordedDraft(ld.draft_id, ld.gameweek, []) for ld in listed or ()
+            if ld.draft_id in unsaved
+        )],
+        key=lambda d: (d.gameweek is None, d.gameweek or 0, d.draft_id),
+    )
     usable_set = set(usable)
     pts: Mapping[int, Mapping[int, int]] = points or {}
     scored: dict[tuple[int, int], int] = {}
@@ -275,7 +302,11 @@ def build_draft_measures(
         if draft.gameweek is None:
             windows.append(DraftWindow(
                 draft.draft_id, None, None,
-                problem="its saved record doesn't say which gameweek it came into force",
+                problem=(
+                    "FPL lists it with no gameweek and no snapshot of its picks was saved"
+                    if draft.draft_id in unsaved
+                    else "its saved record doesn't say which gameweek it came into force"
+                ),
             ))
     # Two drafts in force from the same gameweek: the later one is the redo.
     # Measured side by side both would run to the same end and double every
@@ -301,12 +332,17 @@ def build_draft_measures(
         measured = [gw for gw in span if gw in usable_set] if points is not None else []
         skipped = [gw for gw in span if gw not in measured]
         if draft.lost or not draft.choices:
+            if draft.lost:
+                why = "its picks were gone before any were saved"
+            elif draft.draft_id in unsaved:
+                why = (
+                    "FPL lists it but no snapshot of its picks was saved ('fpl league-recap "
+                    "--draft' saves a draft's picks while FPL still serves them)"
+                )
+            else:
+                why = "no saved copy of its picks can be read"
             windows.append(DraftWindow(
-                draft.draft_id, first, last, skipped=span,
-                problem=(
-                    "its picks were gone before any were saved" if draft.lost
-                    else "no saved copy of its picks can be read"
-                ),
+                draft.draft_id, first, last, skipped=span, problem=why,
             ))
             continue
         if elements is None:
@@ -454,7 +490,7 @@ def build_draft_measures(
     windows.sort(key=lambda w: (w.first_gameweek is None, w.first_gameweek or 0, w.draft_id))
     return DraftMeasures(
         windows=windows, by_manager=by_manager, missing_rows=len(missing),
-        drafts_recorded=bool(drafts),
+        drafts_recorded=bool(recorded),
         without_gameweek=sum(1 for d in drafts if d.gameweek is None),
     )
 
